@@ -1,0 +1,116 @@
+# Lo que necesita Hondana en el servidor. La configuración va en .env (cópialo de .env.ejemplo).
+name: hondana
+
+x-buscador: &buscador
+  build:
+    context: ./buscador
+    args:
+      NOVELAS: ${NOVELAS:-no}
+  image: hondana-buscador
+  shm_size: 1g
+  environment:
+    TZ: ${TZ:-Europe/Madrid}
+    BUSCADOR_USUARIO: ${BUSCADOR_USUARIO:?ponlo en .env}
+    BUSCADOR_CLAVE: ${BUSCADOR_CLAVE:?ponla en .env}
+    BUSCADOR_PROXY: ${PROXY_IP:-}
+    SUWAYOMI_URL: http://suwayomi:4567
+    SUWAYOMI_USUARIO: ${SUWAYOMI_USUARIO:?ponlo en .env}
+    SUWAYOMI_CLAVE: ${SUWAYOMI_CLAVE:?ponla en .env}
+    KAVITA_URL: http://kavita:5000
+    KAVITA_API_KEY: ${KAVITA_API_KEY:-}
+    KAVITA_BIBLIOTECA_MANGA: ${KAVITA_BIBLIOTECA_MANGA:-1}
+    KAVITA_BIBLIOTECA_NOVELAS: ${KAVITA_BIBLIOTECA_NOVELAS:-2}
+    FUENTES_ESPANA: ${FUENTES_ESPANA:-}
+    NOVELAS_FUENTES: ${NOVELAS_FUENTES:-}
+    TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
+    TELEGRAM_CHAT: ${TELEGRAM_CHAT:-}
+  volumes:
+    - ./datos/buscador:/datos
+    - ./biblioteca:/biblioteca
+  depends_on:
+    - suwayomi
+  restart: unless-stopped
+
+services:
+  # Lector: sirve a la app los mangas y las novelas de ./biblioteca
+  kavita:
+    image: jvmilazz0/kavita:latest
+    environment:
+      TZ: ${TZ:-Europe/Madrid}
+    volumes:
+      - ./datos/kavita:/kavita/config
+      - ./biblioteca/mangas:/manga:ro
+      - ./biblioteca/novelas:/novelas:ro
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
+
+  # Descarga los capítulos en ./biblioteca/mangas desde las extensiones que instales
+  suwayomi:
+    image: ghcr.io/suwayomi/suwayomi-server:stable
+    environment:
+      TZ: ${TZ:-Europe/Madrid}
+      AUTH_MODE: simple_login
+      AUTH_USERNAME: ${SUWAYOMI_USUARIO:?ponlo en .env}
+      AUTH_PASSWORD: ${SUWAYOMI_CLAVE:?ponla en .env}
+      DOWNLOAD_AS_CBZ: "true"
+      AUTO_DOWNLOAD_CHAPTERS: "false"   # de los nuevos se encarga el buscador
+      FLARESOLVERR_ENABLED: "true"
+      FLARESOLVERR_URL: http://flaresolverr:8191
+    volumes:
+      - ./datos/suwayomi:/home/suwayomi/.local/share/Tachidesk
+      - ./biblioteca:/home/suwayomi/.local/share/Tachidesk/downloads
+    ports:
+      - "4567:4567"
+    depends_on:
+      - flaresolverr
+    restart: unless-stopped
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    environment:
+      TZ: ${TZ:-Europe/Madrid}
+    restart: unless-stopped
+
+  # Buscar y añadir series desde la app
+  buscador:
+    <<: *buscador
+    ports:
+      - "8091:8091"
+
+  # Lo que se hace solo: capítulos nuevos, escaneo de Kavita y avisos
+  tareas:
+    <<: *buscador
+    command: ["python3", "tareas.py"]
+
+  # Historial de todo lo que lees en la app
+  registro:
+    build: ./registro
+    image: hondana-registro
+    environment:
+      TZ: ${TZ:-Europe/Madrid}
+      REGISTRO_PROXY: ${PROXY_IP:-}
+      REGISTRO_PORTADAS: /portadas
+    volumes:
+      - ./datos/registro:/datos
+      - ./datos/kavita/covers:/portadas:ro
+    ports:
+      - "8092:8092"
+    restart: unless-stopped
+
+  # Opcional: completa las fichas de Kavita. Necesita KAVITA_API_KEY: docker compose --profile fichas up -d
+  komf:
+    profiles: [fichas]
+    image: sndxr/komf:latest
+    environment:
+      TZ: ${TZ:-Europe/Madrid}
+      KOMF_KAVITA_BASE_URI: http://kavita:5000
+      KOMF_KAVITA_API_KEY: ${KAVITA_API_KEY:-}
+      KOMF_LOG_LEVEL: WARN
+    ports:
+      - "127.0.0.1:8085:8085"   # solo desde el propio servidor: su API no pide contraseña
+    volumes:
+      - ./datos/komf:/config
+    depends_on:
+      - kavita
+    restart: unless-stopped

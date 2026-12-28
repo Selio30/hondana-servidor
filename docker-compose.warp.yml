@@ -1,0 +1,25 @@
+# Opcional: Suwayomi sale a Internet por Cloudflare WARP, si tu conexión no llega a alguna de sus fuentes.
+#   docker compose -f docker-compose.yml -f docker-compose.warp.yml up -d
+services:
+  suwayomi:
+    environment:
+      SOCKS_PROXY_ENABLED: "true"
+      SOCKS_PROXY_VERSION: "5"
+      SOCKS_PROXY_HOST: warp
+      SOCKS_PROXY_PORT: "1080"
+    depends_on:
+      - warp
+
+  warp:
+    image: caomingjun/warp:latest
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add: [MKNOD, AUDIT_WRITE, NET_ADMIN]
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv4.conf.all.src_valid_mark=1
+    environment:
+      WARP_SLEEP: "2"
+    volumes:
+      - ./datos/warp:/var/lib/cloudflare-warp
+    restart: unless-stopped

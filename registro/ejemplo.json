@@ -1,0 +1,8 @@
+{"series": [{
+  "key": "kavita/1/1", "title": "Serie 1", "kind": "MANGA", "source": "Kavita", "publication": "UNKNOWN", "adult": false,
+  "status": "READING", "score": 8, "startedOn": "2026-12-03", "finishedOn": null, "total": 3, "changedAt": 1798390000000, "links": {"mal": 98720},
+  "chapters": [
+    {"key": "1101/101", "title": "Capítulo 1", "number": 1.0, "volume": null, "read": true, "page": 20, "pages": 20, "readAt": null},
+    {"key": "1101/102", "title": "Capítulo 2", "number": 2.0, "volume": null, "read": false, "page": 7, "pages": 20, "readAt": 1798300000000}
+  ]
+}]}

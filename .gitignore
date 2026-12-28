@@ -1,0 +1,6 @@
+# Tus datos, tus claves y tu biblioteca no se suben.
+/.env
+/datos/
+/biblioteca/
+__pycache__/
+*.pyc

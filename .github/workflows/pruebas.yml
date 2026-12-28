@@ -1,0 +1,31 @@
+name: Pruebas
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Buscador
+        working-directory: buscador
+        run: python3 -m unittest
+      - name: Registro
+        working-directory: registro
+        run: python3 -m unittest
+      - name: Imágenes y configuración
+        run: |
+          sed -E 's/^(SUWAYOMI|BUSCADOR)_(USUARIO|CLAVE)=$/\1_\2=de-prueba/' .env.ejemplo > .env
+          docker compose --profile fichas config -q
+          docker compose -f docker-compose.yml -f docker-compose.warp.yml config -q
+          docker compose build

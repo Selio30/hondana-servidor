@@ -1,0 +1,35 @@
+# Completa las fichas de Kavita con sinopsis, géneros, estado y portadas. La dirección y la clave de Kavita van en docker-compose.yml y .env.
+kavita:
+  eventListener:
+    enabled: true
+  metadataUpdate:
+    default:
+      aggregate: true
+      mergeTags: true
+      mergeGenres: true
+      seriesCovers: true
+      postProcessing:
+        seriesTitle: true
+        seriesTitleLanguage: "ja-ro"
+        alternativeSeriesTitles: true
+        alternativeSeriesTitleLanguages: ["es", "en", "ja-ro"]
+        languageValue: "es"
+    library:
+      "2":            # el número de la biblioteca de novelas en Kavita
+        libraryType: "NOVEL"
+        aggregate: true
+        mergeTags: true
+        mergeGenres: true
+        seriesCovers: true
+        postProcessing:
+          languageValue: "es"
+database:
+  file: "/config/database.sqlite"
+metadataProviders:
+  defaultProviders:
+    mangaUpdates:
+      enabled: true
+    aniList:
+      priority: 20
+      enabled: true
+logLevel: "WARN"
