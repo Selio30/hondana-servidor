@@ -104,6 +104,11 @@ class Plan(Caso):
         self.assertEqual({43: 30, 44: 22}, self.plan({2: [cap(20, 43, True, "Capítulos del 43 al 47"), cap(22, 44, True)], 3: [cap(30, 43)]})[0])
         self.assertEqual({43: 20}, self.plan({2: [cap(20, 43, False, "Capítulos del 43 al 47")]})[0])
 
+    def test_la_primera_parte_no_se_pide_con_dos_numeros(self):
+        caps = {2: [cap(20, 10), cap(21, 10.2)], 3: [cap(30, 10.1), cap(31, 10.2)]}
+        self.assertEqual({10: 20, 10.2: 21}, self.plan(caps)[0])
+        self.assertEqual({10: 20, 10.1: 30, 10.2: 21}, self.plan(caps, aceptados=[30])[0])
+
     def test_numero_absurdo(self):
         caps = {2: [cap(i, i) for i in range(20, 25)] + [cap(99, 401)], 3: [cap(300 + i, i) for i in range(20, 25)]}
         self.assertNotIn(401, self.plan(caps)[0])
@@ -131,6 +136,33 @@ class Versiones(unittest.TestCase):
         self.assertEqual(set(), b.otras_versiones([partido, [cap(500 + n, n / 2) for n in range(2, 41)]]))
         solo_partes = [cap(n, n + .1) for n in range(1, 20)]
         self.assertEqual(set(), b.otras_versiones([solo_partes, *([cap(100 * k + n, n) for n in range(1, 20)] for k in (1, 2))]))
+
+
+class PrimerasPartes(unittest.TestCase):
+    """Un capítulo en dos partes es el 10 y el 10.2 en unas fuentes, y el 10.1 y el 10.2 en otras."""
+
+    def quedan(self, *todos, espana=0):
+        malos = b.primeras_partes(todos, espana)
+        return [[c["chapterNumber"] for c in caps if c["id"] not in malos] for caps in todos]
+
+    def test_el_10_de_unos_es_el_10_1_de_otros(self):
+        enteras, partidas = [cap(1, 10), cap(2, 10.2)], [cap(11, 10.1), cap(12, 10.2)]
+        self.assertEqual([[10, 10.2], [10.2]], self.quedan(enteras, partidas))
+        self.assertEqual([[10.1, 10.2], [10.2]], self.quedan(partidas, enteras))
+
+    def test_dentro_de_una_fuente_lo_dicen_los_grupos(self):
+        junta = [cap(1, 7, grupo="Uno"), cap(2, 7.2, grupo="Uno"), cap(3, 7.1, grupo="Otro"), cap(4, 7.2, grupo="Otro")]
+        self.assertEqual([[7, 7.2], [7, 7.2, 7.2]], self.quedan([cap(11, 7), cap(12, 7.2)], junta))
+
+    def test_lo_que_puede_ser_un_extra_se_queda(self):
+        extras = [cap(1, 8), cap(2, 8.1), cap(3, 9), cap(4, 9.1), cap(5, 9.2), cap(6, 10), cap(7, 10.5)]
+        self.assertEqual([[8, 9, 10], [8, 8.1, 9, 9.1, 9.2, 10, 10.5]], self.quedan([cap(11, 8), cap(12, 9), cap(13, 10)], extras))
+        self.assertEqual([[7], [7.1, 7.2]], self.quedan([cap(1, 7)], [cap(11, 7.1), cap(12, 7.2)]))
+
+    def test_manda_espana_y_luego_lo_que_ya_esta(self):
+        enteras, partidas = [cap(1, 7, True), cap(2, 7.2, True)], [cap(11, 7.1), cap(12, 7.2)]
+        self.assertEqual([[7.2], [7, 7.2]], self.quedan(partidas, enteras))
+        self.assertEqual([[7.1, 7.2], [7.2]], self.quedan(partidas, enteras, espana=1))
 
 
 class Sustituir(Caso):
@@ -210,6 +242,21 @@ class Busqueda(Caso):
         b.anotar_caidas(fs)
         b.anotar_caidas(fs)
         self.assertEqual(8, len(b.en_pie(fs)), "si fallan muchas a la vez no es cosa suya")
+
+    def test_al_actualizar_una_extension_solo_despiertan_las_suyas(self):
+        self.cambiar(CAIDAS=os.path.join(b.BASE, "caidas-prueba-2.json"), AVISOS=[])
+        with open(b.CAIDAS, "w") as f:
+            json.dump({i: {"desde": 1, "veces": 2} for i in ("una", "otra", "rota")}, f)
+
+        def gql(q, v=None, **_):
+            if "{updateExtension" in q and v["p"] == "ext.rota":
+                raise RuntimeError("no se puede")
+            return {"extensions": {"nodes": [{"pkgName": f"ext.{x}", "name": x, "hasUpdate": x != "otra"} for x in ("una", "otra", "rota")]},
+                    "sources": {"nodes": [*({"id": x, "extension": {"pkgName": f"ext.{x}"}} for x in ("una", "otra", "rota")), {"id": "0", "extension": None}]}}
+        self.cambiar(gql=gql)
+        self.callado(b.actualizar_extensiones)
+        self.assertEqual(["otra", "rota"], list(b.leer_caidas()))
+        self.assertEqual(["🔄 Extensiones actualizadas: una", "⚠️ No se pudieron actualizar: rota"], b.AVISOS)
 
     def test_mejor_mas_enteros_que_mas_sueltos(self):
         self.assertLess(b.cuantos([cap(i, i) for i in range(1, 30)]), b.cuantos([cap(i, i / 10) for i in range(10, 60)]))

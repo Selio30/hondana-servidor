@@ -151,6 +151,18 @@ class Numeracion(Caso):
         self.assertEqual(1, registro.count("| 5.5 Una | repetido |"), registro)
         self.assertNotIn("de Otra", registro, "a la otra ni se le pide")
 
+    def test_la_primera_parte_con_dos_numeros(self):
+        """Un capítulo partido que en unas fuentes es el 10 y el 10.2, y en otras el 10.1 y el 10.2."""
+        partido = lambda n: seguidos(1, 9) | {n: 10, 10.2: 70} | seguidos(11, 25)
+        for espana, latina in ((10.1, 10), (10, 10.1)):
+            for ya_bajada in (False, True):
+                mundo = Mundo(self, Una_ES=partido(espana), Otra=partido(latina))
+                if ya_bajada:
+                    mundo.gql("{enqueueChapterDownloads", {"ids": [i for i in mundo.caps if i // 1000 == 2]})
+                res = mundo.resultado()
+                self.assertEqual({espana: (10, "Una ES"), 10.2: (70, "Una ES")}, {n: v for n, v in res.items() if 10 <= n < 11}, mundo.salida.getvalue())
+                self.assertEqual(1, sum(c["isDownloaded"] and mundo.dentro[i] == 10 for i, c in mundo.caps.items()), "no queda dos veces")
+
     def test_entre_latinas(self):
         self.comprueba(56, Una=seguidos(1, 40), Otra=seguidos(1, 24) | seguidos(25, 55, 1))
 

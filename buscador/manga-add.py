@@ -233,6 +233,18 @@ def anotar_caidas(probadas):
     os.replace(CAIDAS + ".tmp", CAIDAS)
 
 
+def despertar(extensiones):
+    """Las caídas de esas extensiones, recién actualizadas, vuelven a probarse: puede que ya funcionen. Las demás siguen
+    descansando (se actualiza alguna casi a diario)."""
+    c = leer_caidas()
+    if not c:
+        return
+    suyas = {s["id"] for s in gql("{sources{nodes{id extension{pkgName}}}}")["sources"]["nodes"] if (s["extension"] or {}).get("pkgName") in extensiones}
+    with open(CAIDAS + ".tmp", "w") as f:
+        json.dump({i: x for i, x in c.items() if i not in suyas}, f, indent=1)
+    os.replace(CAIDAS + ".tmp", CAIDAS)
+
+
 def buscar_en(fuente, *titulos):
     """Lo que encuentra una fuente con cada título. Si falla con uno, no se insiste con los demás."""
     res = []
@@ -410,6 +422,29 @@ def otras_versiones(todos):
     return malos
 
 
+def primeras_partes(todos, espana=0):
+    """IDs de los que sobran cuando la primera parte de un capítulo tiene dos números: unas fuentes lo dan como 10 y 10.2, y otras
+    como 10.1 y 10.2. Manda la fuente de España, si no la que ya está en el disco y si no la de más prioridad. Un entero junto a
+    sus partes no se toca: pueden ser extras, y eso lo dice la revisión, que mira las páginas."""
+    hay = [{round(c["chapterNumber"], 3) for c in caps} for caps in todos]
+    grupos = {}
+    for i, caps in enumerate(todos):                                    # hay fuentes que juntan lo de varios grupos
+        for c in caps:
+            grupos.setdefault((i, c.get("scanlator")), set()).add(round(c["chapterNumber"], 3))
+    malos = set()
+    for e in {int(n) for nums in hay for n in nums if n >= 1}:
+        una, dos = round(e + .1, 3), round(e + .2, 3)
+        con_dos = [nums for nums in grupos.values() if dos in nums]
+        if not any(e in n and una not in n for n in con_dos) or not any(una in n and e not in n for n in con_dos):
+            continue
+        en_disco = [any(c["isDownloaded"] and round(c["chapterNumber"], 3) in (e, una) for c in caps) for caps in todos]
+        manda = min((i for i, nums in enumerate(hay) if nums & {e, una}), key=lambda i: (i >= espana, not en_disco[i], i))
+        if not {e, una} <= hay[manda]:
+            sobra = una if e in hay[manda] else e
+            malos.update(c["id"] for caps in todos for c in caps if round(c["chapterNumber"], 3) == sobra)
+    return malos
+
+
 def plan_serie(serie, refrescar=True):
     """Devuelve (deseados, a_borrar): por número, el capítulo de la fuente de más prioridad. Entre las
     latinoamericanas gana el que ya está en disco: solo lo sustituye el de España."""
@@ -429,6 +464,8 @@ def plan_serie(serie, refrescar=True):
         todos[i] = [c for c in contexto[i] if c["_n"] is not None]
     erroneos = numeros_erroneos(contexto)
     fallidos |= erroneos | {i for i in otras_versiones(todos) if i not in serie.get("aceptados", [])}
+    valen = [[c for c in caps if c["id"] not in fallidos and c["chapterNumber"] not in descartar] for caps in todos]
+    fallidos |= {i for i in primeras_partes(valen, len(serie["espana"])) if i not in serie.get("aceptados", [])}
     deseado = {}          # número -> (capítulo, manga)
     sin_numero = []
     # Primero las versiones sin censura (de cualquier fuente, por prioridad); luego el resto y, si un número
@@ -600,16 +637,16 @@ def actualizar_extensiones():
     except Exception as e:
         print("No se pudo revisar las extensiones:", e)
         return
-    hechas, malas = [], []
+    hechas, malas, puestas = [], [], set()
     for e in [x for x in ex if x["hasUpdate"]]:
         try:
             gql("mutation($p:String!){updateExtension(input:{id:$p,patch:{update:true}}){clientMutationId}}", {"p": e["pkgName"]}, timeout=180)
             hechas.append(e["name"])
+            puestas.add(e["pkgName"])
         except Exception:
             malas.append(e["name"])
     if hechas:
-        if os.path.exists(CAIDAS):          # puede que alguna ya funcione
-            os.remove(CAIDAS)
+        despertar(puestas)
         avisar("🔄 Extensiones actualizadas: " + ", ".join(sorted(set(hechas))))
     if malas:
         avisar("⚠️ No se pudieron actualizar: " + ", ".join(sorted(set(malas))))
