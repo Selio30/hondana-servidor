@@ -22,8 +22,8 @@ Hondana ──► Buscador ──► Suwayomi ──► biblioteca/ ──► Ka
    └──────► Registro de lectura
 ```
 
-1. Buscas una serie en la app y eliges una ficha. Vale el título en romaji, en inglés o en español, a medias o con alguna errata: el buscador averigua de qué otras formas se llama y la pide en todas tus fuentes en español.
-2. Por cada capítulo se queda con la mejor fuente que lo tenga y comprueba antes que las imágenes se descargan. Las que marques como de España van primero, y las demás rellenan los huecos.
+1. Buscas una serie en la app y dices cuál es. Vale el título en romaji, en inglés o en español, a medias o con alguna errata: en un par de segundos salen las obras que se llaman así.
+2. El buscador la encuentra en tus fuentes en español y [escoge las mejores](#qué-obra-es-y-de-dónde-sale). Las que marques como de España van primero, y las demás rellenan los huecos.
 3. Suwayomi descarga los capítulos en `biblioteca/`, y [se revisan](#la-revisión-de-los-capítulos) antes de enseñarlos.
 4. Kavita los encuentra y la app los enseña, juntos en una sola serie aunque cada fuente la llame de una forma.
 5. Cada 6 horas se buscan capítulos nuevos y, cada noche, si alguna de tus series ha salido ya en una fuente de España.
@@ -100,6 +100,30 @@ Hondana no envía nada por HTTP fuera de la red local. Tienes dos opciones:
 
 No abras los puertos directamente en el router.
 
+## Qué obra es y de dónde sale
+
+En la app se elige la obra, no la fuente. Cada web la llama de una forma y numera a su manera, y la que parece más completa no siempre lo es.
+
+**Qué obras hay** lo dicen tres catálogos públicos, sin cuenta ni clave. De ellos solo se leen las fichas, no los capítulos:
+
+| Catálogo | Qué se le pregunta |
+|----------|--------------------|
+| AniList | Qué obras se llaman así, con su portada, autor, año y estado |
+| MangaUpdates | Lo mismo, para lo que no tiene AniList, los títulos en español y las erratas. También por qué capítulo van |
+| MangaDex | Cómo se llama en español y en qué capítulo acaba |
+
+Les llega lo que buscas y los títulos de tus series, desde tu servidor y no desde el móvil, que tampoco les pide las portadas. Si no responden, se puede buscar en las fuentes.
+
+**De dónde sale** lo decide el buscador, que mira todas tus fuentes en español:
+
+1. Las que marques como de España van primero.
+2. Las demás rellenan lo que falte: se escogen las cinco más completas. Si se sabe en qué capítulo acaba la obra, los que pasan de ahí no cuentan.
+3. Se descartan las que no se dejan descargar, las que publican la novela con el título del manga y las que no numeran como las demás. Hay webs que cuentan cada extra como un capítulo más: llegan más lejos que ninguna, pero cada número suyo es otro capítulo. Se descubre comparando las páginas de unos pocos.
+
+- **Si ya tienes la serie**, se completa: no se duplica ni se vuelve a descargar lo que ya está.
+- **Si una obra no sale**, al final de la lista se puede buscar en las fuentes y elegir una ficha. Tarda entre 20 y 70 segundos.
+- **Con Hondana 0.14.4 o anterior** se sigue eligiendo la ficha de una fuente. Buscar por obra necesita la 0.14.5.
+
 ## La revisión de los capítulos
 
 Las fuentes publican a veces el original sin traducir, repiten capítulos, los dejan a medias o los numeran distinto que las demás. Por eso cada capítulo nuevo se mira antes de que llegue a Kavita:
@@ -133,6 +157,8 @@ Lo que se decide para cada serie queda en `datos/buscador/series.json`. También
 
 ```sh
 docker compose exec buscador manga-add --lista                       # tus series y de dónde sale cada una
+docker compose exec buscador manga-add --obras "título"              # qué obras se llaman así, con su ID
+docker compose exec buscador manga-add --obra ID --simular           # de qué fuentes saldría; sin --simular, la añade
 docker compose exec buscador manga-add --sincronizar                 # buscar capítulos nuevos ahora
 docker compose exec buscador manga-add --quitar "título"             # qué se borraría; con --confirmar, lo borra
 docker compose exec buscador revisar-capitulos --informe "título"    # qué se cambiaría en una serie (menos el idioma), sin tocar nada
@@ -158,8 +184,8 @@ docker run --rm -v "$PWD/buscador:/pruebas:ro" -w /pruebas hondana-buscador pyth
 (cd registro && python3 -m unittest)
 ```
 
-Hondana lee las mismas páginas del buscador que se ven en el navegador. Si cambias sus clases o sus formularios, hay que cambiar también la app. Lo comprueba `ContratoConHondana`, en `buscador/test_buscador.py`. Lo que la app envía al registro está en `registro/ejemplo.json`.
+Hondana lee las mismas páginas del buscador que se ven en el navegador. Si cambias sus clases o sus formularios, hay que cambiar también la app. Lo comprueban `ContratoPorObra` y, para las versiones anteriores de la app y lo que no está en los catálogos, `ContratoConHondana`, en `buscador/test_buscador.py`. Lo que la app envía al registro está en `registro/ejemplo.json`.
 
 ## Licencia
 
-[Apache 2.0](LICENSE) para lo que hay en este repositorio. Kavita, Suwayomi, FlareSolverr, Komf, WARP, Tesseract, numpy, Pillow y lightnovel-crawler se descargan de sus propios sitios y tienen cada uno la suya. Este proyecto no tiene relación con ellos.
+[Apache 2.0](LICENSE) para lo que hay en este repositorio. Kavita, Suwayomi, FlareSolverr, Komf, WARP, Tesseract, numpy, Pillow y lightnovel-crawler se descargan de sus propios sitios y tienen cada uno la suya. Este proyecto no tiene relación con ellos ni con los catálogos que consulta.
