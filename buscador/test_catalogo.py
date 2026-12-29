@@ -101,7 +101,7 @@ class Buscar(ConCatalogos):
         self.assertEqual(("Solo Leveling", "Manhwa", ["Solo Leveling"]), (x["titulo"], x["tipo"], c.titulos(x)[0]))
 
     def test_si_no_responden_no_se_rompe(self):
-        self.assertIsNone(c.la_obra("algo que no existe"))
+        self.assertEqual([], c.obras("algo que no existe"))
         self.cambiar("pedir", mock.Mock(side_effect=OSError("sin red")))
         lista, dicho = self.callado(c.obras, "algo")
         self.assertEqual([], lista)

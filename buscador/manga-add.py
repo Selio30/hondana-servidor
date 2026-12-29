@@ -953,31 +953,59 @@ def entrada(f, m):
     return {"id": m["id"], "titulo": m["title"], "fuente": f["name"] + (" ES" if f["id"] in ESPANA else "")}
 
 
+NOTAS = re.compile(r"\s*[(\[].*?[)\]]\s*|\s+(?:manga|manhwa|manhua)$", re.I)     # lo que le añade la web: «… (Español)», «… Manga»
+
+
 def se_llama(titulo, obra):
-    """¿Tiene esa obra ese título? Basta con lo que va antes de los dos puntos («Frieren» es «Frieren: Beyond Journey's End»), y no
-    cuenta lo que añada la web: «… (Español)», «… Manga»."""
-    sin_notas = re.sub(r"\s*[(\[].*?[)\]]\s*|\s+(manga|manhwa|manhua)$", " ", titulo, flags=re.I)
-    return any(mismo_titulo(x, y) for x in (titulo, sin_notas) for t in cat.titulos(obra)[1] for y in (t, t.split(":")[0]))
+    """¿Tiene esa obra ese título? Basta con lo que va antes de los dos puntos si ninguna otra empieza igual: «Frieren» es «Frieren:
+    Beyond Journey's End», pero «Sword Art Online» puede ser cualquiera de sus arcos."""
+    titulos = cat.titulos(obra)[1]
+    for t in list(titulos):
+        corto = normalizar(t.split(":")[0])
+        if ":" in t and not any(a == corto or a.startswith(corto + " ") for a in obra.get("ajenos", ())):
+            titulos.append(corto)
+    return any(mismo_titulo(titulo, t) for t in titulos)
+
+
+def cual_es(titulo, obras):
+    """De unas obras que se llaman así, cuál es, o None si no está claro. Antes la que lo lleva de título principal, luego la que lo
+    tiene de apodo y al final la que solo se llama casi igual; entre varias, la más conocida. Un apodo puede ser de muchas, y entonces
+    tiene que serlo con diferencia: «ReZero» lo es de tres partes de la misma historia."""
+    def junto(t):
+        return normalizar(t).replace(" ", "")
+
+    def lugar(x):
+        return 0 if junto(titulo) in map(junto, (x["titulo"], x["ingles"])) else 1 if junto(titulo) in map(junto, cat.titulos(x)[1]) else 2
+
+    mejor = min(map(lugar, obras))
+    a, *resto = sorted((x for x in obras if lugar(x) == mejor), key=lambda x: -x["popularidad"])
+    return a if not resto or mejor == 0 or a["popularidad"] > 5 * resto[0]["popularidad"] else None
 
 
 def identificar(titulo, ident=None, exacto=False):
     """La ficha completa (ver catalogo.py) de la obra que se busca, o None si ningún catálogo la conoce. [exacto]: el título es el
-    de una ficha o una serie, sin erratas ni a medias, así que una obra que solo se le parece es otra."""
+    de una ficha o una serie, sin erratas ni a medias, así que una obra que solo se le parece es otra («La princesa y el dragón»
+    acababa siendo «El hogar de la brisa y el dragón»)."""
     if ident:
         try:
             return cat.obra(ident)
         except Exception as e:
             print(f"No se puede leer la ficha de la obra: {str(e)[:100]}", flush=True)
             fallar("no responde el catálogo de obras; prueba dentro de un rato")
-    x = cat.la_obra(titulo)
+    lista = cat.obras(titulo, 5)
+    asi = [x for x in lista if se_llama(titulo, x)] if exacto else []
+    x = cual_es(titulo, asi) if asi else next(iter(lista), None)        # si no, la más probable: puede que otro catálogo sí la llame así
     x = cat.completa(x) if x else None
-    return x if x and (not exacto or se_llama(titulo, x)) else None
+    if not exacto or x and se_llama(titulo, x):
+        return x
+    sin_notas = NOTAS.sub(" ", titulo).strip()                          # con ellas, los catálogos no encuentran nada
+    return identificar(sin_notas, exacto=True) if sin_notas not in ("", titulo) else None
 
 
 def titulos_de(serie):
     """Los títulos que se le conocen a una serie de la biblioteca."""
     ident = serie.get("obra", {}).get("id")
-    x = cat.si_puede("El catálogo", cat.obra, ident) if ident else cat.la_obra(serie["titulo"])
+    x = cat.si_puede("El catálogo", cat.obra, ident) if ident else identificar(serie["titulo"], exacto=True)
     return cat.titulos(x)[1] if x else []
 
 

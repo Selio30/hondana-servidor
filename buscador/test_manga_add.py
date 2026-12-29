@@ -402,14 +402,50 @@ class Obra(Caso):
         self.assertEqual("Shiokaze to Ryuu no Sumika", quien("la princesa y el dragón"), "si lo ha escrito alguien, puede ser una errata")
         self.assertIsNone(quien("La princesa y el dragón", exacto=True))
         self.assertEqual("Shiokaze to Ryuu no Sumika", quien("El hogar de la brisa y el dragón", exacto=True))
+        self.assertEqual([], b.titulos_de({"titulo": "La princesa y el dragón", "espana": [], "latam": []}), "ni se busca en España por los de otra")
 
     def test_que_titulos_son_de_una_obra(self):
         frieren = ficha("al1", "Sousou no Frieren", "Frieren: Más allá del final del viaje", ingles="Frieren: Beyond Journey's End")
-        for t in ("Sousou no Frieren", "Frieren", "frieren: beyond journeys end", "Frieren: Más allá del fin del viaje", "Sousou no Frieren (Español)", "[ES] Frieren",
-                  "Sousou no Frieren Manga"):
+        for t in ("Sousou no Frieren", "Frieren", "frieren: beyond journeys end", "Frieren: Más allá del fin del viaje"):
             self.assertTrue(b.se_llama(t, frieren), t)
-        for t in ("Frieren y compañía", "Sousou no Frieren 2", "Más allá del final", "(Manga)", ""):
+        for t in ("Frieren y compañía", "Sousou no Frieren 2", "Más allá del final", ""):
             self.assertFalse(b.se_llama(t, frieren), t)
+
+    def quien(self, titulo, *obras, exacto=True):
+        """El id de la obra que se identifica por ese título si AniList tiene esas: (título, inglés, conocida, apodos…)."""
+        hay = self.con_catalogos()
+        for i, (romaji, ingles, pop, *apodos) in enumerate(obras, 1):
+            hay.media(i, romaji, ingles, *apodos, pop=pop)
+        return (b.identificar(titulo, exacto=exacto) or {}).get("id")
+
+    def test_un_titulo_que_es_el_principio_de_varias_no_es_de_ninguna(self):
+        arcos = ("Sword Art Online: Progressive", None, 90000), ("Sword Art Online: Aincrad", None, 8000)
+        self.assertIsNone(self.quien("Sword Art Online", *arcos), "ni siquiera del más conocido")
+        self.assertEqual("al2", self.quien("Sword Art Online: Aincrad", *arcos), "la que se llama así, aunque no sea la más conocida")
+        self.assertIsNotNone(self.quien("Sword Art Online", *arcos, exacto=False), "si lo ha escrito alguien, la más conocida")
+        frieren = ("Sousou no Frieren", "Frieren: Beyond Journey's End", 90000), ("Sousou no Frieren Anthology", None, 900)
+        self.assertEqual("al1", self.quien("Frieren", *frieren), "aquí ninguna otra empieza igual")
+
+    def test_un_apodo_que_llevan_varias_no_dice_cual_es(self):
+        partes = [(f"Re:Zero kara Hajimeru Isekai Seikatsu: Dai-{n} Shou", None, pop, "ReZero") for n, pop in ((2, 6675), (4, 3489))]
+        for t in ("ReZero", "Re:Zero"):
+            self.assertIsNone(self.quien(t, ("Re:Zero kara Hajimeru Isekai Seikatsu: Dai-1 Shou", None, 9000), *partes), t)
+        slime = ("Tenchura! Tensei Shitara Slime Datta Ken", None, 1192, "Tensura"), ("Tensei Shitara Slime datta Ken", None, 63981, "Tensura")
+        self.assertEqual("al2", self.quien("Tensura", *slime), "la serie es mucho más conocida que su derivada")
+        self.assertEqual("al2", self.quien("Tensura", ("Tenchura", None, 99999, "Tensura 0"), *slime[1:]), "el apodo es ese, y no uno que se le parece")
+
+    def test_si_varias_llevan_ese_titulo_la_mas_conocida(self):
+        self.assertEqual("al2", self.quien("One Punch-Man", ("One Punch Man", None, 13639), ("One Punch-Man", "One-Punch Man", 177630)))
+        for t in ("Tokyo Ghoul", "TokyoGhoul"):
+            self.assertEqual("al2", self.quien(t, ("Tokyo Ghoul:re", None, 207655, "Tokyo Ghoul", "TokyoGhoul"), ("Tokyo Ghoul", None, 202996, "TokyoGhoul")), "más que un apodo")
+        self.assertEqual("al2", self.quien("Youjoku Senki", ("Youjo Senki", None, 60000, "Youjoku Senki 0"), ("Youjoku Senki", None, 9)), "y más que una errata")
+
+    def test_lo_que_anade_la_web_al_titulo_no_cuenta(self):
+        for t in ("Sousou no Frieren (Español)", "[ES] Sousou no Frieren", "Sousou no Frieren Manga"):
+            self.assertEqual("al1", self.quien(t, ("Sousou no Frieren", None, 9)), t)
+        self.assertEqual("al2", self.quien("Fate [Heaven's Feel]", ("Fate", None, 90000), ("Fate: Heaven's Feel", None, 9, "Fate [Heaven's Feel]")), "aquí es parte del título")
+        self.assertEqual("al1", self.quien("[Oshi no Ko]", ("[Oshi no Ko]", None, 9)))
+        self.assertIsNone(self.quien("(Manga)", ("Sousou no Frieren", None, 9)))
 
     def test_los_titulos_de_una_serie_de_la_biblioteca(self):
         hay = self.con_catalogos()
@@ -439,7 +475,7 @@ class PorObra(Caso):
 
     def setUp(self):
         self.est, self.obras, self.apuntadas = {"series": []}, {"al1": self.FARO}, []
-        self.cambiar(b.cat, obra=lambda i: self.obras[i], la_obra=lambda t: None, completa=lambda x: x)
+        self.cambiar(b.cat, obra=lambda i: self.obras[i], obras=lambda t, maximo: [], completa=lambda x: x)
         self.cambiar(en_pie=lambda fs: fs, anotar_caidas=lambda fs: None, descargable=lambda caps, limite=45: True, que_es=lambda caps: "", cola=lambda: [],
                      mismo_capitulo=lambda c, d: c["name"] == d["name"], leer_paginas=lambda listas, segundos: {c["id"] for l in listas for c in l},
                      ordenar_biblioteca=lambda series: None, arrancar_descargas=lambda: True, guardar_estado=lambda est: None, sin_revisar=lambda ids=None: [],
@@ -479,7 +515,7 @@ class PorObra(Caso):
 
     def test_la_ficha_que_se_elige_dice_la_obra_y_no_como_se_numera(self):
         self.con_faro()
-        self.cambiar(b.cat, la_obra=lambda t: self.FARO)
+        self.cambiar(b.cat, obras=lambda t, maximo: [self.FARO])
         self.assertEqual((["Uno ES"], ["Entera", "Corta"]), self.anade(None, elegido=2))
         self.assertIn("La ficha elegida (Corrida) no sirve", self.dicho)
         self.est["series"].clear()
@@ -487,7 +523,7 @@ class PorObra(Caso):
 
     def test_la_ficha_que_solo_se_parece_a_una_obra_no_es_esa_obra(self):
         self.con(Dos=("La princesa y el faro", {n: f"princesa {n}" for n in range(1, 6)}), Tres=("El último faro", oficial()))
-        self.cambiar(b.cat, la_obra=lambda t: self.FARO)
+        self.cambiar(b.cat, obras=lambda t, maximo: [self.FARO])
         self.assertEqual(([], ["Dos"]), self.anade(None, elegido=1))
         self.assertEqual(("La princesa y el faro", None), (self.est["series"][0]["titulo"], self.est["series"][0].get("obra")))
 

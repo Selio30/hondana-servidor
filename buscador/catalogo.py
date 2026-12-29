@@ -255,11 +255,6 @@ def obras(texto, maximo=12):
     return lista
 
 
-def la_obra(texto):
-    """La que se busca, o None si ningún catálogo conoce nada que se llame así."""
-    return next(iter(obras(texto, 3)), None)
-
-
 def _guardadas():
     try:
         with open(CACHE) as f:
