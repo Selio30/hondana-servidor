@@ -6,7 +6,7 @@ si cambian sus clases o sus formularios hay que cambiarla a la vez (FinderPages,
 
 Variables: BUSCADOR_USUARIO y BUSCADOR_CLAVE, obligatorias; BUSCADOR_PROXY, la IP del proxy inverso, si lo hay.
 """
-import hmac, html, http.cookies, json, os, secrets, subprocess, sys, threading, time, urllib.parse
+import hmac, html, http.cookies, json, os, re, secrets, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = os.path.dirname(os.path.realpath(__file__))
@@ -46,29 +46,11 @@ def _vacio():
 
 
 trabajo = _vacio()      # lo que cambia la biblioteca (añadir, quitar, sincronizar…), uno cada vez
-consulta = _vacio()     # búsqueda de candidatos: solo lee, así que va aparte y no espera a la cola
+consulta = _vacio()     # la última búsqueda: solo lee, así que va aparte y no espera a la cola
 cola_trabajos = []      # trabajos esperando turno: {"args", "titulo", "prog"}
 cerrojo = threading.Lock()
 PORTADAS = os.path.join(BASE, "portadas")
-MARCA_JSON = "@@CANDIDATOS@@ "       # línea con los candidatos en JSON (manga-add --candidatos --json)
-PREFS_F = os.path.join(BASE, ".preferencias.json")
-
-
-def leer_prefs():
-    try:
-        with open(PREFS_F) as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-def guardar_prefs(**cambios):
-    prefs = leer_prefs()
-    prefs.update(cambios)
-    tmp = PREFS_F + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(prefs, f)
-    os.replace(tmp, PREFS_F)
+MARCA_JSON = "@@CANDIDATOS@@ "       # línea con lo encontrado en JSON (manga-add --obras --json, y --candidatos --json)
 
 
 def ocupado(t):
@@ -82,9 +64,12 @@ def _arrancar(t, args, titulo, prog=MANGA_ADD, tipo="", extra=None):
 
     def leer():
         for linea in p.stdout:
-            t["salida"] += linea
+            if t["proc"] is p:
+                t["salida"] += linea
         p.wait()
         with cerrojo:
+            if t["proc"] is not p:      # era una búsqueda que ha dejado paso a otra
+                return
             t["hecho"] = True      # ya se ha leído toda la salida (incluida la línea JSON)
             t["codigo"] = p.returncode
             if t is trabajo and cola_trabajos:
@@ -106,11 +91,22 @@ def lanzar(args, titulo, prog=MANGA_ADD):
 
 
 def consultar(args, titulo, extra):
+    """Una búsqueda nueva. Si hay otra a medias, la nueva la sustituye: es la que se quiere ver."""
     with cerrojo:
         if ocupado(consulta):
-            return False
+            consulta["proc"].terminate()
         _arrancar(consulta, args, titulo, tipo="candidatos", extra=extra)
-        return True
+
+
+def encontrado():
+    """Lo que ha encontrado la última búsqueda."""
+    for l in consulta["salida"].splitlines():
+        if l.startswith(MARCA_JSON):
+            try:
+                return json.loads(l[len(MARCA_JSON):])
+            except ValueError:
+                pass
+    return []
 
 
 def en_marcha():
@@ -169,13 +165,6 @@ button.peligro{background:var(--mal);color:#fff}
 .papelera:hover,.papelera:focus-visible{opacity:1;background:color-mix(in srgb,var(--mal) 14%,transparent);text-decoration:none}
 .acciones{display:flex;gap:8px;flex-wrap:wrap}
 @media(max-width:560px){.acciones>button,.acciones>.boton{flex:1 1 100%}}
-.opciones{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
-.seg{display:inline-flex;background:var(--panel2);border:1px solid var(--borde);border-radius:11px;padding:3px;max-width:100%}
-.seg input{position:absolute;opacity:0;width:0;height:0}
-.seg label{padding:7px 12px;border-radius:8px;cursor:pointer;color:var(--suave);font-size:.9em;text-align:center;flex:1;white-space:nowrap}
-.seg input:checked+label{background:var(--acento);color:var(--acento-t);font-weight:600}
-.seg input:focus-visible+label{outline:2px solid var(--acento);outline-offset:2px}
-@media(max-width:560px){.seg{display:flex;width:100%}}
 .casilla{display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:.92em;color:var(--suave)}
 .casilla input{width:18px;height:18px;accent-color:var(--acento)}
 .chip{display:inline-block;padding:1px 9px;border-radius:99px;background:var(--panel2);border:1px solid var(--borde);
@@ -214,7 +203,8 @@ font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;max-height
 .sinportada{aspect-ratio:2/3;display:flex;align-items:center;justify-content:center;background:var(--panel2);color:var(--suave);font-size:2rem}
 .cand .info{padding:10px;display:flex;flex-direction:column;gap:5px;flex:1}
 .cand .fuente{font-weight:650;font-size:.92em;overflow-wrap:anywhere}
-.cand .sub{font-size:.8em;color:var(--suave);overflow-wrap:anywhere}
+.cand .sub,.cand .otro{font-size:.8em;color:var(--suave);overflow-wrap:anywhere}
+.cand .chips{display:flex;gap:4px;flex-wrap:wrap}
 .cand form{margin-top:auto;padding-top:6px} .cand button{width:100%;padding:9px}
 .login{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
 .login .tarjeta{width:100%;max-width:380px;padding:26px}
@@ -252,7 +242,7 @@ def pagina(cuerpo, refrescar=False, titulo="Manga", nav=True, activo=""):
         vivo = '<span class="punto" title="En marcha"></span>' if ocupado(trabajo) else ""
         enlaces = [("/", "Inicio", ""), ("/trabajo", "Trabajo", vivo)]
         if consulta["titulo"]:
-            enlaces.append(("/candidatos", "Candidatos", '<span class="punto"></span>' if ocupado(consulta) else ""))
+            enlaces.append(("/candidatos", "Búsqueda", '<span class="punto"></span>' if ocupado(consulta) else ""))
         enlaces.append(("/salir", "Salir", ""))
         barra = ('<header class="barra"><div class="in"><a class="marca" href="/">📚 <span class="txt">Manga</span></a><nav class="nav">'
                  + "".join(f'<a href="{u}" class="{"on" if u == activo else ""}">{t}{x}</a>' for u, t, x in enlaces)
@@ -394,7 +384,7 @@ Desaparecerá de Kavita y se perderá el progreso de lectura. No se puede deshac
             return self.responder(self.vista_trabajo(), 200)
         if ruta == "/candidatos":
             return self.responder(self.vista_candidatos(), 200)
-        if ruta.startswith("/portada/") and ruta[9:].isdigit():
+        if re.fullmatch(r"/portada/(al|mu)?\d+", ruta):
             return self.portada(ruta[9:])
         if ruta != "/":
             return self.responder(pagina("<p>No encontrado. <a href='/'>Volver</a></p>"), 404)
@@ -445,6 +435,15 @@ Desaparecerá de Kavita y se perderá el progreso de lectura. No se puede deshac
             lanzar(args, ("Buscar novela: " if accion == "/novela_simular" else "Añadir novela: ") + titulo, MANGA_NOVELA)
         elif accion == "/sincronizar":
             lanzar(["--sincronizar"], "Sincronización completa")
+        elif accion == "/buscar" and titulo:                # qué obras hay con ese nombre
+            solo = bool(datos.get("solo_espana"))
+            consultar(["--obras", "--json", "--", titulo], "Obras: " + titulo, extra={"titulo": titulo, "solo_espana": solo, "obras": True})
+            return self.redirigir("/candidatos")
+        elif accion == "/anadir_obra":                      # y se añade una: las fuentes las escoge el programa
+            obra, nombre = datos.get("obra", [""])[0], (datos.get("nombre", [""])[0]).strip()[:200]
+            if not re.fullmatch(r"(al|mu)\d{1,15}", obra) or not nombre:
+                return self.responder(pagina("<p>Obra no válida. <a href='/'>Volver</a></p>"), 400)
+            lanzar([f"--obra={obra}"] + (["--solo-espana"] if datos.get("solo_espana") else []) + ["--", nombre], "Añadir: " + nombre)
         elif accion == "/elegir" and titulo and not titulo.startswith("-"):
             ident = datos.get("id", [""])[0]
             if not ident.isdigit():
@@ -454,12 +453,9 @@ Desaparecerá de Kavita y se perderá el progreso de lectura. No se puede deshac
             lanzar(args, "Añadir (elegido): " + nombre)
         elif accion in ("/anadir", "/simular") and titulo and not titulo.startswith("-"):
             modo = "elegir" if datos.get("modo", [""])[0] == "elegir" else "auto"
-            if accion == "/anadir" and datos.get("recordar"):
-                guardar_prefs(modo=modo)
             solo = bool(datos.get("solo_espana"))
             if accion == "/anadir" and modo == "elegir":
-                consultar(["--candidatos", "--json", titulo], "Candidatos: " + titulo,
-                          extra={"titulo": titulo, "solo_espana": solo})
+                consultar(["--candidatos", "--json", titulo], "Fuentes: " + titulo, extra={"titulo": titulo, "solo_espana": solo})
                 return self.redirigir("/candidatos")
             args = [titulo]
             if accion == "/simular":
@@ -495,25 +491,19 @@ Desaparecerá de Kavita y se perderá el progreso de lectura. No se puede deshac
             f'<div class="chips">{chips_fuentes(f)}</div></div>'
             f'<a class="papelera" href="/novela_quitar?t={urllib.parse.quote(t)}" title="Quitar" aria-label="Quitar">🗑️</a></div>'
             for t, f in novelas) or '<p class="pista">Aún no tienes novelas.</p>'
-        elegir = leer_prefs().get("modo") == "elegir"
-        chk_auto, chk_elegir = ("", " checked") if elegir else (" checked", "")
         filtro = ('<input type="search" placeholder="Filtrar…" data-filtro="lista-series" aria-label="Filtrar series">'
                   if len(series) > 6 else "")
         return pagina(f"""{avisos}
 <div class="rejilla dos">
 <section class="tarjeta"><h2>➕ Añadir manga</h2>
-<form method="post" action="/anadir" class="campos"><input type="hidden" name="recordar" value="1">
+<form method="post" action="/buscar" class="campos">
 <input type="text" name="titulo" placeholder="Título: romaji, inglés o español" required autocomplete="off" enterkeyhint="search">
-<div class="opciones">
-<div class="seg" role="radiogroup" aria-label="Cómo elegir la ficha">
-<input type="radio" id="m-auto" name="modo" value="auto"{chk_auto}><label for="m-auto">⚡ Automático</label>
-<input type="radio" id="m-elegir" name="modo" value="elegir"{chk_elegir}><label for="m-elegir">👆 Elijo yo</label></div>
-<label class="casilla"><input type="checkbox" name="solo_espana"> Solo España</label></div>
-<div class="acciones"><button type="submit" data-espera="Buscando…">Añadir</button>
-<button type="submit" class="sec" formaction="/simular" data-espera="Buscando…">Solo buscar</button></div>
+<label class="casilla"><input type="checkbox" name="solo_espana"> Solo España, sin rellenar con lo latinoamericano</label>
+<div class="acciones"><button type="submit" data-espera="Buscando…">Buscar</button></div>
 </form>
-<p class="pista"><b>Elijo yo</b> enseña antes las fichas con portada (20–70 s). <b>Solo buscar</b> prueba el modo automático
-sin descargar nada. Si ya tienes la serie, se amplían sus fuentes en vez de duplicarla, y al terminar te llega un aviso por Telegram, si lo has configurado.</p>
+<p class="pista">Escríbelo como lo conozcas y di cuál es. De las fuentes se encarga el programa: coge las de España y completa con
+las latinoamericanas que numeren igual. Si ya la tienes, se completa en vez de duplicarla. Cuando se pueda leer te llega un aviso por
+Telegram, si lo has configurado.</p>
 </section>
 <section class="tarjeta"><h2>📖 Añadir novela ligera</h2>
 <form method="post" action="/novela_anadir" class="campos">
@@ -568,19 +558,15 @@ España y luego la latinoamericana. Se lee en Kavita.</p>
             return pagina('<div class="tarjeta">No hay ninguna búsqueda. <a href="/">Volver</a></div>', titulo="Candidatos", activo="/candidatos")
         titulo = consulta["extra"].get("titulo", "")
         solo = consulta["extra"].get("solo_espana")
+        if consulta["extra"].get("obras"):
+            return self.vista_obras(titulo, solo)
         if ocupado(consulta):
             seg = int(time.time() - consulta["inicio"])
             return pagina(f"""<section class="tarjeta"><h1>🔎 Buscando «{html.escape(titulo)}»</h1>
 <div class="estado-t"><span class="giro"></span> <b>Preguntando a las fuentes…</b> <span class="chip">{seg} s</span>
 <span class="pista" style="margin:0">suele tardar entre 20 y 70 s</span></div>
 <pre data-final>{html.escape(consulta["salida"]) or 'Empezando…'}</pre></section>""", refrescar=True, titulo="Buscando", activo="/candidatos")
-        lista = []
-        for l in consulta["salida"].splitlines():
-            if l.startswith(MARCA_JSON):
-                try:
-                    lista = json.loads(l[len(MARCA_JSON):])
-                except ValueError:
-                    pass
+        lista = encontrado()
         ocultos = (f'<input type="hidden" name="titulo" value="{html.escape(titulo, quote=True)}">'
                    + ('<input type="hidden" name="solo_espana" value="1">' if solo else ""))
         tarjetas, anterior = [], None
@@ -611,14 +597,50 @@ España y luego la latinoamericana. Se lee en Kavita.</p>
             aviso = (f'<div class="aviso ok">📚 Ya tienes {", ".join(f"«{html.escape(t)}»" for t in tienes)}. '
                      "Si eliges una ficha de esa obra, se añade como fuente más: no se duplica ni se vuelve a descargar.</div>"
                      if tienes else "")
-            cuerpo = f"""{aviso}<p class="pista" style="margin:0 0 14px">Pulsa «Elegir» en la ficha que quieras. Se busca la misma
-obra en las demás fuentes para rellenar huecos; tu ficha va la primera de su grupo (las de <span class="chip es">España</span>
-siguen teniendo prioridad si eliges una latinoamericana).</p>
+            cuerpo = f"""{aviso}<p class="pista" style="margin:0 0 14px">Pulsa «Elegir» en una ficha de la obra que quieras, sin
+mirar cuántos capítulos tiene: se busca en todas las fuentes y el programa se queda con las mejores, las de
+<span class="chip es">España</span> primero. La tuya va la primera de su grupo, si numera como las demás.</p>
 <div class="cands">{''.join(tarjetas)}</div>
 <form method="post" action="/anadir" style="margin-top:20px">{ocultos}<input type="hidden" name="modo" value="auto">
 <button type="submit" class="sec" data-espera="Añadiendo…">Ninguna me convence: elegir automáticamente</button></form>"""
-        return pagina(f"""<section class="tarjeta"><h1>🔎 Candidatos para «{html.escape(titulo)}» <span class="cont">{len(lista)}</span></h1>
-{cuerpo}</section>""", titulo="Candidatos", activo="/candidatos")
+        return pagina(f"""<section class="tarjeta"><h1>🔎 En las fuentes: «{html.escape(titulo)}» <span class="cont">{len(lista)}</span></h1>
+{cuerpo}</section>""", titulo="Búsqueda", activo="/candidatos")
+
+    def vista_obras(self, titulo, solo):
+        """Qué obras hay con ese nombre. La app sabe que son obras por «data-busqueda» y lee el título, el «.giro» mientras busca,
+        el aviso si no hay ninguna y, de cada una, «data-obra» y su portada."""
+        for _ in range(40):                 # tarda un par de segundos: se espera, en vez de enseñar que se está buscando
+            if not ocupado(consulta):
+                break
+            time.sleep(0.1)
+        if ocupado(consulta):
+            return pagina(f"""<section class="tarjeta" data-busqueda="obras"><h1>🔎 Buscando «{html.escape(titulo)}»</h1>
+<div class="estado-t"><span class="giro"></span> <b>Mirando qué obras hay…</b> <span class="chip">{int(time.time() - consulta["inicio"])} s</span></div>
+<pre data-final>{html.escape(consulta["salida"]) or 'Empezando…'}</pre></section>""", refrescar=True, titulo="Buscando", activo="/candidatos")
+        solo_campo = '<input type="hidden" name="solo_espana" value="1">' if solo else ""
+        tarjetas = []
+        for x in encontrado():
+            img = (f'<img class="portada" src="/portada/{html.escape(x["id"])}" loading="lazy" alt="">' if x["portada"] else '<div class="sinportada">📕</div>')
+            van = "" if not x["capitulos"] else f'{x["capitulos"]} cap.' if x["estado"] == "terminada" else f'va por el {x["capitulos"]}'
+            chips = "".join(f'<span class="chip">{html.escape(str(t))}</span>' for t in (x["tipo"], x["año"], x["estado"], van, "+18" if x["adultos"] else "") if t)
+            datos = html.escape(json.dumps(x, ensure_ascii=False), quote=True)
+            tuya = '<span class="chip ok">📚 ya la tienes</span>' if x["tienes"] else ""
+            tarjetas.append(
+                f'<div class="cand{" tienes" if x["tienes"] else ""}" data-obra="{datos}">{img}<div class="info"><div class="fuente">{html.escape(x["titulo"])}</div>'
+                + (f'<div class="otro">{html.escape(x["otro"])}</div>' if x["otro"] else "")
+                + f'<div class="chips">{chips}{tuya}</div><div class="sub">{html.escape(x["autor"])}</div>'
+                f'<form method="post" action="/anadir_obra">{solo_campo}<input type="hidden" name="obra" value="{html.escape(x["id"])}">'
+                f'<input type="hidden" name="nombre" value="{html.escape(x["titulo"], quote=True)}">'
+                f'<button type="submit" data-espera="Añadiendo…">{"Completar" if x["tienes"] else "Añadir"}</button></form></div></div>')
+        en_fuentes = f"""<form method="post" action="/anadir" style="margin-top:20px"><input type="hidden" name="titulo" value="{html.escape(titulo, quote=True)}">
+{solo_campo}<input type="hidden" name="modo" value="elegir"><button type="submit" class="sec" data-espera="Buscando…">¿No está? Buscar en las fuentes, que tarda más</button></form>"""
+        cuerpo = (f"""<p class="pista" style="margin:0 0 14px">Di cuál es y el programa busca sus capítulos: los de España primero y, los que falten,
+en español latinoamericano.</p><div class="cands">{''.join(tarjetas)}</div>""" if tarjetas else
+                  '<div class="aviso mal">Los catálogos no responden ahora mismo. Prueba dentro de un rato, o busca en las fuentes.</div>' if "no responde" in consulta["salida"] else
+                  '<div class="aviso mal">No se conoce ninguna obra que se llame así. Prueba con otro título, en romaji, inglés o español.</div>')
+        return pagina(f"""<section class="tarjeta" data-busqueda="obras"><h1>🔎 «{html.escape(titulo)}» <span class="cont">{len(tarjetas)}</span></h1>
+{cuerpo}{en_fuentes}</section>""", titulo="Búsqueda", activo="/candidatos")
+
 
 if __name__ == "__main__":
     if not CRED["WEB_USER"] or len(CRED["WEB_PASS"]) < 8:

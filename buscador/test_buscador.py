@@ -1,10 +1,13 @@
-"""Pruebas del buscador contra un Suwayomi y un Kavita de mentira, sin red: python3 -m unittest
+"""Pruebas del buscador contra un Suwayomi, un Kavita y unos catálogos de mentira, sin red: python3 -m unittest
 
-La de «ContratoConHondana» lee las páginas igual que la app (FinderPages, en MangaFinder.kt). Si falla, la app tampoco las entendería.
+Las de «ContratoPorObra» y «ContratoConHondana» leen las páginas igual que la app (FinderPages, en MangaFinder.kt). Si fallan, la app tampoco
+las entendería.
 """
-import contextlib, http.client, importlib.util, io, json, os, re, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
+import contextlib, html, http.client, importlib.util, io, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
+
+from test_catalogo import Catalogos
 
 APP = os.path.dirname(os.path.realpath(__file__))
 
@@ -127,10 +130,16 @@ class ConServicios(unittest.TestCase):
         return subprocess.run([sys.executable, *args], cwd=APP, env={**self.env, **env}, capture_output=True, text=True, encoding="utf-8", timeout=60)
 
 
-class ContratoConHondana(ConServicios):
+class ConWeb(ConServicios):
+    """La web en marcha, y lo que hace la app con ella."""
+
+    def programas(self):
+        """La carpeta con los programas que se usan."""
+        return APP
+
     def setUp(self):
         super().setUp()
-        self.web = subprocess.Popen([sys.executable, "manga-web.py"], cwd=APP, env=self.env, stdout=subprocess.DEVNULL)
+        self.web = subprocess.Popen([sys.executable, "manga-web.py"], cwd=self.programas(), env=self.env, stdout=subprocess.DEVNULL)
         self.addCleanup(self.web.wait)
         self.addCleanup(self.web.terminate)
         self.cookie = ""
@@ -164,6 +173,146 @@ class ContratoConHondana(ConServicios):
             time.sleep(0.2)
         self.fail(f"{ruta} no termina")
 
+    def con_sesion(self):
+        self.cookie = self.entrar().headers["Set-Cookie"].split(";")[0]
+
+    def series(self):
+        with open(os.path.join(self.datos, "series.json"), encoding="utf-8") as f:
+            return [(s["titulo"], [m["fuente"] for m in s["espana"]], [m["fuente"] for m in s["latam"]]) for s in json.load(f)["series"]]
+
+
+def manga_add_con_catalogos():
+    """manga-add de verdad, menos lo que contestan los catálogos: así lo lanza la web en ContratoPorObra."""
+    if sys.argv[-1] == "lenta":
+        print("AniList pide esperar 9 segundos…", flush=True)
+        time.sleep(60)
+    b, hay = modulo("manga-add.py"), Catalogos()
+    hay.media(1, "Saigo no Toudai", "The Last Lighthouse", "El último faro", caps=4, año=2019, pop=900)
+    hay.media(2, "Lighthouse & \"Compañía\" <b>", estado="RELEASING", año=None, adulto=True)
+    hay.serie("lighthouse", 9, "Lighthouse Keeper", completed=False, latest_chapter=7)
+    b.cat.pedir = hay.pedir
+    b.main()
+
+
+class ContratoPorObra(ConWeb):
+    """Se busca qué obras se llaman así, se elige una y el servidor escoge las fuentes. Así lo hace la app desde la 0.14.5."""
+
+    # Lo que espera la app de cada obra (FinderWork). Con otro tipo no podría leerla
+    CAMPOS = {"id": str, "titulo": str, "otro": str, "tipo": str, "año": int | None, "autor": str, "estado": str, "capitulos": int | None, "adultos": bool, "tienes": str}
+
+    def programas(self):
+        """La web de verdad y, a su lado, el manga-add de los catálogos de mentira."""
+        carpeta = os.path.join(self.tmp.name, "programas")
+        os.mkdir(carpeta)
+        shutil.copy(os.path.join(APP, "manga-web.py"), carpeta)
+        for programa, orden in (("manga-add.py", "import test_buscador; test_buscador.manga_add_con_catalogos()"),
+                                ("manga-novela.py", f"import runpy; runpy.run_path({os.path.join(APP, 'manga-novela.py')!r}, run_name='__main__')")):
+            with open(os.path.join(carpeta, programa), "w", encoding="utf-8") as f:
+                f.write(f"import sys\nsys.path.insert(0, {APP!r})\n{orden}\n")
+        os.mkdir(os.path.join(self.datos, "portadas"))
+        with open(os.path.join(self.datos, "portadas", "al1"), "wb") as f:      # las demás no se pueden bajar: no hay red
+            f.write(b"\x89PNG" + b"0" * 600)
+        return carpeta
+
+    def buscar(self, titulo, **mas):
+        r, _ = self.pedir("POST", "/buscar", titulo=titulo, **mas)
+        self.assertEqual((303, "/candidatos"), (r.status, r.headers["Location"]), "por la dirección sabe la app que este servidor busca obras")
+        return self.leer(self.esperar("/candidatos"), titulo)
+
+    def leer(self, t, titulo):
+        """({id: (obra, portada, tarjeta)}, aviso) de la página, como la lee la app."""
+        self.assertIn('data-busqueda="obras"', t)
+        self.assertEqual(titulo, html.unescape(re.search("«(.*)»", re.search("<h1>(.*?)</h1>", t)[1])[1]))
+        obras = {}
+        for tarjeta in re.findall(r'<div class="cand[ "].*?</form>', t, re.S):
+            x, portada = json.loads(html.unescape(re.search(r'data-obra="(.*?)"', tarjeta)[1])), re.search(r'<img[^>]* src="(.*?)"', tarjeta)
+            for campo, tipo in self.CAMPOS.items():
+                self.assertIsInstance(x[campo], tipo, campo)
+            obras[x["id"]] = {k: x[k] for k in self.CAMPOS}, portada and portada[1], tarjeta
+        aviso = re.search(r'class="aviso mal">(.*?)</div>', t)
+        return obras, aviso and aviso[1]
+
+    def anadir(self, **campos):
+        r, _ = self.pedir("POST", "/anadir_obra", **campos)
+        self.assertEqual((303, "/trabajo"), (r.status, r.headers["Location"]))
+        t = self.esperar("/trabajo")
+        self.assertNotIn("error", re.search(r'class="estado-t">(.*?)</div>', t, re.S)[1], t[-1500:])
+        return re.search(r"<h1>(.*?)</h1>", t)[1]
+
+    def test_buscar_elegir_y_anadir_como_lo_hace_la_app(self):
+        for ruta, campos in (("/buscar", {"titulo": "x"}), ("/anadir_obra", {"obra": "al1", "nombre": "x"})):
+            self.assertEqual(401, self.pedir("POST", ruta, **campos)[0].status, "sin sesión no se hace nada, y la app vuelve a entrar")
+        self.con_sesion()
+        obras, _ = self.buscar("lighthouse")
+        self.assertEqual({"al1", "al2", "mu9"}, set(obras))
+        obra, portada, tarjeta = obras["al1"]
+        self.assertEqual({"id": "al1", "titulo": "Saigo no Toudai", "otro": "The Last Lighthouse", "tipo": "Manga", "año": 2019, "autor": "Fulano", "estado": "terminada",
+                          "capitulos": 4, "adultos": False, "tienes": ""}, obra)
+        self.assertEqual("image/png", self.pedir("GET", portada)[0].headers["Content-Type"])
+        self.assertNotIn("tienes", tarjeta.split(">")[0].split("data-obra")[0])
+        rara, sin_portada, _ = obras["al2"]
+        self.assertEqual(("Lighthouse & \"Compañía\" <b>", None, None, True, None), (rara["titulo"], rara["año"], rara["capitulos"], rara["adultos"], sin_portada))
+        self.assertEqual(("en curso", 7), (obras["mu9"][0]["estado"], obras["mu9"][0]["capitulos"]), "la que solo conoce MangaUpdates")
+
+        self.assertEqual("Añadir: Saigo no Toudai", self.anadir(obra="al1", nombre="Saigo no Toudai", solo_espana="1"))
+        self.assertEqual([("Saigo no Toudai", ["Uno ES"], [])], self.series())
+        self.assertEqual({700, 701}, set(Suwayomi.encolados))
+        obra, _, tarjeta = self.buscar("el último faro")[0]["al1"]
+        self.assertEqual("Saigo no Toudai", obra["tienes"])
+        self.assertIn('class="cand tienes"', tarjeta)
+
+        inicio = self.pedir("GET", "/")[1].split("Tus novelas")
+        self.assertEqual([1, 0], [x.count('<div class="tit">Saigo no Toudai</div>') for x in inicio])
+
+        self.anadir(obra="al1", nombre="Saigo no Toudai")                       # se completa con las demás fuentes, sin duplicarla
+        self.assertEqual([("Saigo no Toudai", ["Uno ES"], ["Dos"])], self.series())
+        self.assertLessEqual({802, 803, 804}, set(Suwayomi.encolados))
+
+    def test_los_formularios_llevan_lo_que_se_ha_pedido(self):
+        """Los que usa el navegador: la app manda los suyos."""
+        self.con_sesion()
+        for mas, solo in (({}, []), ({"solo_espana": "on"}, ["1"])):
+            obras, _ = self.buscar("lighthouse", **mas)
+            campos = dict(re.findall(r'name="(\w+)" value="(.*?)"', obras["al2"][2]))
+            self.assertEqual(("al2", "Lighthouse & \"Compañía\" <b>"), (campos["obra"], html.unescape(campos["nombre"])))
+            pagina = self.pedir("GET", "/candidatos")[1]
+            en_fuentes = re.search(r'<form method="post" action="/anadir".*?</form>', pagina, re.S)[0]
+            self.assertIn('name="titulo" value="lighthouse"', en_fuentes)
+            self.assertIn('name="modo" value="elegir"', en_fuentes)
+            for formulario in (obras["al2"][2], en_fuentes):
+                self.assertEqual(solo, re.findall(r'name="solo_espana" value="(.*?)"', formulario))
+        self.assertIn('<form method="post" action="/buscar"', self.pedir("GET", "/")[1])
+
+    def test_si_no_hay_ninguna_dice_por_que(self):
+        self.con_sesion()
+        self.assertIn("al1", self.buscar("--lighthouse")[0], "es un título, no una opción")
+        for titulo in ("nada que exista", "<b>«nada»</b>"):
+            obras, aviso = self.buscar(titulo)
+            self.assertEqual({}, obras, titulo)
+            self.assertIn("No se conoce ninguna obra que se llame así.", aviso)
+
+    def test_lo_que_no_es_una_obra_no_se_anade(self):
+        self.con_sesion()
+        for obra, nombre in (("1", "x"), ("al1 --quitar=x", "x"), ("al", "x"), ("al1", " ")):
+            self.assertEqual(400, self.pedir("POST", "/anadir_obra", obra=obra, nombre=nombre)[0].status, (obra, nombre))
+        self.assertIn("No hay ningún trabajo", self.pedir("GET", "/trabajo")[1])
+
+    def test_una_busqueda_nueva_sustituye_a_la_que_esta_a_medias(self):
+        self.con_sesion()
+        self.pedir("POST", "/buscar", titulo="lenta")
+        t = self.pedir("GET", "/candidatos")[1]
+        self.assertEqual(({}, None), self.leer(t, "lenta"))
+        estado = re.search(r'class="estado-t">(.*?)</div>', t, re.S)[1]
+        self.assertIn('class="giro"', estado)
+        self.assertRegex(estado, r'class="chip">\d+ s<')
+        self.assertEqual("AniList pide esperar 9 segundos…", re.search(r"<pre[^>]*>(.*?)</pre>", t, re.S)[1].strip())
+        self.assertIn("al1", self.buscar("lighthouse")[0])
+
+
+class ContratoConHondana(ConWeb):
+    """Se elige la ficha de una fuente: así lo hacen las versiones de la app hasta la 0.14.4 y, con lo que no está en los catálogos, también las
+    demás. Aquí los catálogos no responden."""
+
     def test_buscar_elegir_y_anadir_como_lo_hace_la_app(self):
         r, _ = self.pedir("GET", "/candidatos")
         self.assertEqual((303, "/login"), (r.status, r.headers["Location"]), "sin sesión, la app espera que la manden a entrar")
@@ -195,9 +344,7 @@ class ContratoConHondana(ConServicios):
         t = self.esperar("/trabajo")
         self.assertIn("El último faro", re.search(r"<h1>(.*?)</h1>", t)[1])
         self.assertNotIn("error", re.search(r'class="estado-t">(.*?)</div>', t, re.S)[1])
-        with open(os.path.join(self.datos, "series.json"), encoding="utf-8") as f:
-            serie = json.load(f)["series"][0]
-        self.assertEqual((["Uno ES"], ["Dos"]), ([m["fuente"] for m in serie["espana"]], [m["fuente"] for m in serie["latam"]]))
+        self.assertEqual([("El último faro", ["Uno ES"], ["Dos"])], self.series())
         self.assertEqual({700, 701, 802, 803, 804}, set(Suwayomi.encolados), "el 1 y el 2 de España, y lo demás de relleno")
         self.assertEqual((["suwa"], ["yomi"]), (Suwayomi.entradas[0]["user"], Suwayomi.entradas[0]["pass"]))
 
@@ -205,6 +352,13 @@ class ContratoConHondana(ConServicios):
         t = self.esperar("/trabajo")
         self.assertIn("error", re.search(r'class="estado-t">(.*?)</div>', t, re.S)[1])
         self.assertIn("NOVELAS_FUENTES", t)
+
+    def test_si_los_catalogos_no_responden_se_puede_buscar_en_las_fuentes(self):
+        self.con_sesion()
+        self.pedir("POST", "/buscar", titulo="El último faro")
+        t = self.esperar("/candidatos")
+        self.assertIn('class="aviso mal">Los catálogos no responden ahora mismo.', t)
+        self.assertIn('name="modo" value="elegir"', t)
 
     def test_la_sesion_funciona_por_http_y_va_cifrada_por_https(self):
         self.assertNotIn("Secure", self.entrar().headers["Set-Cookie"])
