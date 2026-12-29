@@ -577,7 +577,8 @@ España y luego la latinoamericana. Se lee en Kavita.</p>
                                 + ('<span class="chip ok">📚 ya la tienes</span>' if x.get("tienes") else "") + "</div>")
                 anterior = obra.lower()
             ident = int(x["id"])
-            sueltos = x["capitulos"] - x.get("enteros", x["capitulos"])
+            # Si no tiene ningún entero, van por partes (1.1, 1.2…) o es uno sin número: esos son sus capítulos
+            sueltos = x["capitulos"] - (x.get("enteros") or x["capitulos"])
             img = (f'<img class="portada" src="/portada/{ident}" loading="lazy" alt="">' if x.get("portada")
                    else '<div class="sinportada">📕</div>')
             chips = (f'<span class="chip es">España</span>' if x["espana"] else '<span class="chip">Latinoamérica</span>')

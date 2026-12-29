@@ -372,6 +372,21 @@ class ContratoConHondana(ConWeb):
         self.assertEqual(403, self.pedir("POST", "/login", {"Origin": "https://otra.example"}, username="lector", password="una-clave-larga")[0].status)
 
 
+class SuwayomiPorPartes(Suwayomi):
+    """La fuente de España solo tiene el primer capítulo, en dos partes."""
+    CAPS = Suwayomi.CAPS | {7: capitulos(7, [1.1, 1.2])}
+
+
+class FichasPorPartes(ConWeb):
+    SUWAYOMI = SuwayomiPorPartes
+
+    def test_sus_partes_son_sus_capitulos(self):
+        self.con_sesion()
+        self.pedir("POST", "/anadir", titulo="El último faro", modo="elegir")
+        fichas = re.findall(r'class="fuente">(.*?)<.*?class="chip">(\d+ cap.*?)<', self.esperar("/candidatos"), re.S)
+        self.assertEqual([("Uno", "2 cap."), ("Dos", "4 cap. + 1 extra")], fichas, "la app lee el número que va delante de «cap»")
+
+
 class Arranque(ConServicios):
     def test_sin_clave_no_arranca(self):
         for clave in ("", "corta"):
