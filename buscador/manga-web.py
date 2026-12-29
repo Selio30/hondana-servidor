@@ -585,19 +585,20 @@ España y luego la latinoamericana. Se lee en Kavita.</p>
                    + ('<input type="hidden" name="solo_espana" value="1">' if solo else ""))
         tarjetas, anterior = [], None
         for x in lista:
-            obra = x["titulo"].strip().lower()
-            if obra != anterior:   # separador entre obras distintas
-                tarjetas.append(f'<div class="obra">{html.escape(x["titulo"])}'
+            obra = (x.get("obra") or x["titulo"]).strip()
+            if obra.lower() != anterior:   # separador entre obras distintas
+                tarjetas.append(f'<div class="obra">{html.escape(obra)}'
                                 + ('<span class="chip ok">📚 ya la tienes</span>' if x.get("tienes") else "") + "</div>")
-                anterior = obra
+                anterior = obra.lower()
             ident = int(x["id"])
+            sueltos = x["capitulos"] - x.get("enteros", x["capitulos"])
             img = (f'<img class="portada" src="/portada/{ident}" loading="lazy" alt="">' if x.get("portada")
                    else '<div class="sinportada">📕</div>')
             chips = (f'<span class="chip es">España</span>' if x["espana"] else '<span class="chip">Latinoamérica</span>')
             tarjetas.append(
                 f'<div class="cand{" tienes" if x.get("tienes") else ""}">{img}<div class="info">'
                 f'<div class="fuente">{html.escape(x["fuente"])}</div>'
-                f'<div style="display:flex;gap:4px;flex-wrap:wrap">{chips}<span class="chip">{x["capitulos"]} cap.</span></div>'
+                f'<div style="display:flex;gap:4px;flex-wrap:wrap">{chips}<span class="chip">{x["capitulos"] - sueltos} cap.{f" + {sueltos} extra" if sueltos else ""}</span></div>'
                 f'<div class="sub">{html.escape(x["titulo"])}</div>'
                 f'<form method="post" action="/elegir">{ocultos}<input type="hidden" name="id" value="{ident}">'
                 f'<input type="hidden" name="nombre" value="{html.escape(x["titulo"], quote=True)}">'

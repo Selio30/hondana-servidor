@@ -6,13 +6,13 @@ Cada serie guarda una lista de fuentes ordenada por prioridad (series.json):
   2. Las demás fuentes en español, como relleno.
 Por cada número de capítulo se descarga la versión de la fuente de mayor prioridad que lo tenga.
 Si más adelante aparece en España un capítulo que se bajó en latinoamericano, se descarga
-la versión de España y se borra la latinoamericana (solo cuando la de España ya está descargada).
+la versión de España y se borra la latinoamericana (solo cuando la de España ya está descargada y revisada).
 
 Uso:
   manga-add "título" [--simular] [--sin-descarga] [--solo-espana] [--fuente N]
   manga-add --candidatos "título"        (lista las fichas encontradas, sin añadir nada)
   manga-add --elegir ID ["título"]       (añade la ficha que elijas; --preguntar lo hace en el terminal)
-Se puede escribir el título en romaji, inglés o español: se buscan también sus otros títulos
+Se puede escribir el título en romaji, inglés o español, a medias o con erratas: se buscan también sus otros títulos
 (AniList / MangaUpdates). Si la serie ya está en la biblioteca, se amplían sus fuentes en vez de duplicarla.
 Al terminar la descarga llega un aviso por Telegram, si está configurado (manga-add --comprobar-avisos, desde tareas.py).
   manga-add --sincronizar [--simular]     (lo ejecuta tareas.py cada 6 h)
@@ -21,8 +21,15 @@ Al terminar la descarga llega un aviso por Telegram, si está configurado (manga
   manga-add --quitar "título" [--confirmar]   (borra una serie y sus capítulos)
   manga-add --ampliar                     (vuelve a buscar fuentes para todas las series, menos las que tengan "fija" en
                                            series.json: sus fuentes se eligieron a mano, porque por el título se mezclan con otra obra)
+
+Las fuentes no siempre numeran igual ni publican siempre traducido, así que una serie puede llevar en series.json:
+  "numeracion"   qué número tiene en la serie cada capítulo de cada fuente (ver numero_en)
+  "descartados"  capítulos que no valen: repetidos, sin traducir, incompletos, de otra obra o pegados en tiras (los pone
+                 revisar-capitulos.py; con --aceptar pasan a "aceptados" y ya no se vuelven a apartar)
+  "descartar"    números que no hacen falta, los dé la fuente que los dé (extras que repiten otro capítulo)
+  "fallidos"     los que no se pudieron descargar; se vuelven a intentar pasados unos días
 """
-import argparse, base64, urllib.parse, difflib, fcntl, glob, json, os, re, subprocess, sys, tempfile, time, unicodedata, urllib.request, zipfile
+import argparse, base64, urllib.parse, difflib, fcntl, glob, io, json, os, re, sqlite3, subprocess, sys, tempfile, time, unicodedata, urllib.request, zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -86,7 +93,12 @@ def gql(query, variables=None, timeout=90, _reintento=True):
     return d["data"]
 
 
+SIGNOS = str.maketrans({"×": " x ", "Ω": " omega ", "ω": " omega ", "α": " alpha ", "β": " beta ", "γ": " gamma ", "√": " root ", "∞": " infinity "})
+
+
 def normalizar(t):
+    # Los signos que distinguen un título de otro no se pueden perder: «Saint Seiya Ω» no es «Saint Seiya»
+    t = re.sub("['’‘`´]", "", t.translate(SIGNOS))              # «Hell's Paradise» y «Hells Paradise» son lo mismo
     t = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower()
     return re.sub(r"[^a-z0-9]+", " ", t).strip()
 
@@ -98,12 +110,35 @@ def parecido(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
+VACIAS = set("a an and the el la los las un una uno unos unas de del y e o u al en no wa ga wo ni to na da mo desu".split())
+
+
+def mismo_titulo(a, b):
+    """Si dos títulos son el mismo salvo erratas, partículas o espacios. El parecido de letras no basta: «La reencarnación de
+    un slime» y «La reencarnación de un ángel» se parecen un 85 %, y «Tokyo Ghoul» y «Tokyo Ghoul:re», un 88 %."""
+    a, b = normalizar(a), normalizar(b)
+    if not a or not b:
+        return False
+    if a.replace(" ", "") == b.replace(" ", ""):
+        return True
+    a, b = ([x for x in t.split() if x not in VACIAS] for t in (a, b))
+    if [x for x in a if x.isdigit()] != [x for x in b if x.isdigit()]:          # otra parte, otra temporada
+        return False
+    if not a or len(a) != len(b):
+        return difflib.SequenceMatcher(None, "".join(a), "".join(b)).ratio() >= 0.95
+    return all(x == y or len(x + y) > 4 and difflib.SequenceMatcher(None, x, y).ratio() >= 0.7 for x, y in zip(a, b))
+
+
 # ---------------------------------------------------------------- estado
 
 def leer_estado():
     if os.path.exists(ESTADO):
         with open(ESTADO) as f:
-            return json.load(f)
+            est = json.load(f)
+        for s in est["series"]:
+            if isinstance(s.get("fallidos"), list):     # antes era una lista, y para siempre
+                s["fallidos"] = {str(i): {"desde": 0, "veces": 1} for i in s["fallidos"]}
+        return est
     return {"series": []}
 
 
@@ -118,6 +153,43 @@ def ids_de(serie):
     return [m["id"] for m in serie["espana"] + serie["latam"]]
 
 
+# Lo que se conserva de una serie al volver a buscar sus fuentes
+PROPIO = ("fija", "numeracion", "descartados", "descartar", "fallidos", "aceptados")
+ESPERAS = (1, 3, 7, 14, 30)     # días hasta volver a intentar un capítulo que falló, vino sin traducir o a medias
+
+
+def en_espera(x):
+    """Si a un capítulo apartado aún no le toca otro intento. Los repetidos, los de otra obra y las tiras no se vuelven a
+    intentar."""
+    return x.get("motivo") in ("repetido", "otra obra", "tiras") or time.time() < x["desde"] + ESPERAS[min(x.get("veces", 1), len(ESPERAS)) - 1] * 86400
+
+
+def apartar(lista, ident, **datos):
+    """Apunta un capítulo en «fallidos» o «descartados»; si ya estaba, la próxima espera es más larga."""
+    antes = lista.get(str(ident), {})
+    lista[str(ident)] = datos | {"desde": int(time.time()), "veces": antes.get("veces", 0) + 1}
+
+
+def numero_en(serie, m, c):
+    """El número que tiene en la serie el capítulo [c] de la fuente [m], o None si esa fuente no vale para él.
+    Lo normal es el suyo, salvo lo que diga «numeracion» en series.json:
+      a_mano       {"id de capítulo": n}   ese capítulo es el n (para una fuente latina, además, es el que se usa)
+      desfases     {"id de fuente": [{"desde": n, "hasta": n, "suma": k}]}   esa fuente va k números por detrás en ese tramo
+      latam_desde  {"id de fuente": n}     las latinas solo valen desde ese número suyo; las que no estén, para nada
+      titulos      {"id de capítulo": t}   el título que lleva en Kavita, si no debe ser «Capítulo n»
+    (Hay obras en las que el 103 de una fuente es el 146,5 de las demás, y fuentes que cuentan como entero un extra y van uno
+    por delante desde ahí.)"""
+    r, n = serie.get("numeracion", {}), c["chapterNumber"]
+    if str(c["id"]) in r.get("a_mano", {}):
+        return r["a_mano"][str(c["id"])]
+    if "latam_desde" in r and m["id"] not in {x["id"] for x in serie["espana"]} and n < r["latam_desde"].get(str(m["id"]), float("inf")):
+        return None
+    for d in r.get("desfases", {}).get(str(m["id"]), []):
+        if d["desde"] <= n <= d.get("hasta", float("inf")):
+            return round(n + d["suma"], 3)
+    return n
+
+
 # ---------------------------------------------------------------- Suwayomi
 
 def fuentes():
@@ -125,13 +197,54 @@ def fuentes():
     return [s for s in d if s["lang"] in ("es", "es-419")]
 
 
-def buscar_en(fuente, titulo):
+CAIDAS = os.path.join(BASE, ".fuentes-caidas.json")      # {id de fuente: {"desde", "veces"}}, ver apartar()
+NO_RESPONDEN = set()
+
+
+def leer_caidas():
     try:
-        d = gql("mutation($s:LongString!,$q:String){fetchSourceManga(input:{source:$s,type:SEARCH,query:$q,page:1}){mangas{id title thumbnailUrl}}}",
-                {"s": fuente["id"], "q": titulo}, timeout=60)
-        return [(fuente, m, parecido(titulo, m["title"])) for m in d["fetchSourceManga"]["mangas"]]
+        with open(CAIDAS) as f:
+            return json.load(f)
     except Exception:
-        return []
+        return {}
+
+
+def en_pie(fs):
+    """Las fuentes en las que merece la pena buscar. Las que fallan siempre, dos veces o más en días distintos, descansan unos
+    días: cada una agota su plazo y retrasa a las buenas. Las de España se prueban siempre."""
+    c = leer_caidas()
+    return [f for f in fs if f["id"] in ESPANA or c.get(f["id"], {}).get("veces", 0) < 2 or not en_espera(c[f["id"]])]
+
+
+def anotar_caidas(probadas):
+    """Apunta cuáles han fallado. Si son muchas a la vez no es cosa suya: no hay red, o el servidor va cargado."""
+    malas = {f["id"] for f in probadas} & NO_RESPONDEN
+    if len(malas) > .3 * len(probadas):
+        return
+    c = leer_caidas()
+    for f in probadas:
+        if f["id"] in malas:
+            if time.time() - c.get(f["id"], {}).get("desde", 0) > 43200:        # varios fallos en un rato cuentan como uno:
+                apartar(c, f["id"])                                             # irá cargada, o nos frena por buscar mucho
+        else:
+            c.pop(f["id"], None)
+    with open(CAIDAS + ".tmp", "w") as f:
+        json.dump(c, f, indent=1)
+    os.replace(CAIDAS + ".tmp", CAIDAS)
+
+
+def buscar_en(fuente, *titulos):
+    """Lo que encuentra una fuente con cada título. Si falla con uno, no se insiste con los demás."""
+    res = []
+    for t in titulos:
+        try:
+            d = gql("mutation($s:LongString!,$q:String){fetchSourceManga(input:{source:$s,type:SEARCH,query:$q,page:1}){mangas{id title thumbnailUrl}}}",
+                    {"s": fuente["id"], "q": t}, timeout=25)            # las que funcionan tardan menos de 10
+        except Exception:
+            NO_RESPONDEN.add(fuente["id"])
+            break
+        res += [(fuente, m, parecido(t, m["title"])) for m in d["fetchSourceManga"]["mangas"]]
+    return res
 
 
 CAMPOS = "id chapterNumber name scanlator isDownloaded"
@@ -140,10 +253,10 @@ CAMPOS = "id chapterNumber name scanlator isDownloaded"
 SIN_RESPUESTA = set()   # mangas cuya fuente no respondió en esta pasada
 
 
-def capitulos(manga_id, refrescar=True):
+def capitulos(manga_id, refrescar=True, timeout=120):
     if refrescar:
         try:
-            d = gql("mutation($id:Int!){fetchChapters(input:{mangaId:$id}){chapters{%s}}}" % CAMPOS, {"id": manga_id}, timeout=120)
+            d = gql("mutation($id:Int!){fetchChapters(input:{mangaId:$id}){chapters{%s}}}" % CAMPOS, {"id": manga_id}, timeout=timeout)
             return d["fetchChapters"]["chapters"]
         except Exception:
             SIN_RESPUESTA.add(manga_id)
@@ -160,29 +273,56 @@ def info_manga(manga_id):
 def pagina_ok(ruta):
     req = urllib.request.Request(SUWAYOMI + ruta, headers={"Authorization": AUTH})
     try:
-        with WEB.open(req, timeout=60) as r:
+        with WEB.open(req, timeout=20) as r:
             return r.status == 200 and r.headers.get("Content-Type", "").startswith("image/") and len(r.read(2048)) > 1000
     except Exception:
         return False
 
 
-def descargable(caps):
-    """Comprueba todas las páginas del primer capítulo y del último."""
-    for cid in {caps[0]["id"], caps[-1]["id"]}:
-        try:
-            pags = gql("mutation($id:Int!){fetchChapterPages(input:{chapterId:$id}){pages}}", {"id": cid}, timeout=120)["fetchChapterPages"]["pages"]
-        except Exception:
-            return False
-        if not pags:
-            return False
-        with ThreadPoolExecutor(6) as ex:
-            if not all(ex.map(pagina_ok, pags)):
+def descargable(caps, limite=45):
+    """Comprueba todas las páginas del primer capítulo y del último, en [limite] segundos como mucho: lo normal son cinco, y
+    una fuente que tarda minutos en dar unas páginas atascaría el añadido y después la descarga."""
+    fin, ex = time.time() + limite, ThreadPoolExecutor(6)
+    try:
+        for cid in {caps[0]["id"], caps[-1]["id"]}:
+            pags = gql("mutation($id:Int!){fetchChapterPages(input:{chapterId:$id}){pages}}", {"id": cid},
+                       timeout=max(1, fin - time.time()))["fetchChapterPages"]["pages"]
+            if not pags or not all(ex.map(pagina_ok, pags, timeout=max(1, fin - time.time()))):
                 return False
-    return True
+        return True
+    except Exception:           # no responde, o no le ha dado tiempo
+        return False
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
+def que_es(caps):
+    """"novela", "tiras" o "" (páginas de manga), mirando unas páginas del último capítulo.
+    novela  hay fuentes que la publican, en páginas de solo texto, con el mismo título que el manga, y como suele tener más
+            capítulos se elegiría antes. Una de esas páginas tiene unas 200 palabras; una de manga, menos de 75
+    tiras   otras pegan las páginas de diez en diez en una imagen larguísima, que en un lector de páginas no se puede leer"""
+    try:
+        from PIL import Image
+        pags = gql("mutation($id:Int!){fetchChapterPages(input:{chapterId:$id}){pages}}", {"id": caps[-1]["id"]}, timeout=30)["fetchChapterPages"]["pages"]
+        palabras, largas = [], 0
+        for ruta in [pags[round((len(pags) - 1) * x)] for x in (.35, .5, .65)]:
+            with WEB.open(urllib.request.Request(SUWAYOMI + ruta, headers={"Authorization": AUTH}), timeout=20) as r:
+                datos = r.read()
+            ancho, alto = Image.open(io.BytesIO(datos)).size
+            if alto > 2.2 * ancho:
+                largas += 1
+                continue
+            texto = subprocess.run(["tesseract", "-", "-", "-l", "spa", "--psm", "6"], input=datos, capture_output=True, timeout=60,
+                                   env={**os.environ, "OMP_THREAD_LIMIT": "1"}).stdout.decode("utf-8", "replace")
+            palabras.append(len(re.findall(r"[a-záéíóúüñ]{4,}", texto.lower())))
+        return "tiras" if largas >= 2 else "novela" if len(palabras) >= 2 and sorted(palabras)[-2] > 110 else ""
+    except Exception:
+        return ""
 
 
 SIN_CENSURA = re.compile(r"sin\s*censura|uncensor|decensor|descensur|sin\s*censurar", re.I)
 NUM_EN_NOMBRE = re.compile(r"cap[ií]tulo\s*(\d+(?:[.,]\d+)?)", re.I)
+VARIOS = re.compile(r"cap[ií]tulos\s+(?:del?\s+)?\d+\s*(?:al?|-|–|hasta)\s*\d+", re.I)   # «Capítulos del 43 al 47»: repite los siguientes
 
 
 def marcar_sin_censura(caps):
@@ -204,7 +344,7 @@ def unicos(caps):
     """Un capítulo por número; si hay varias versiones, la sin censura, luego la del grupo
     con más capítulos (a igualdad, la ya descargada)."""
     grupos = Counter(ch.get("scanlator") or "" for ch in caps)
-    clave = lambda c: (c.get("_sc", False), grupos[c.get("scanlator") or ""], c["isDownloaded"])
+    clave = lambda c: (c.get("_sc", False), not VARIOS.search(c.get("name") or ""), grupos[c.get("scanlator") or ""], c["isDownloaded"])
     elegido = {}
     for ch in caps:
         n = ch["chapterNumber"]
@@ -218,7 +358,7 @@ def unicos(caps):
 
 
 def cola():
-    return gql("{downloadStatus{queue{state tries chapter{id mangaId}}}}")["downloadStatus"]["queue"]
+    return gql("{downloadStatus{queue{state tries chapter{id mangaId chapterNumber}}}}")["downloadStatus"]["queue"]
 
 
 # ---------------------------------------------------------------- sincronización
@@ -246,22 +386,59 @@ def numeros_erroneos(todos):
     return malos
 
 
+RACHA = 4
+
+
+def otras_versiones(todos):
+    """IDs de los sueltos que no son extras: hay fuentes que suben otra versión de cada capítulo (en color, casi siempre)
+    como 140.5, 141.5, 142.5… Van en rachas, tienen al lado su capítulo entero y la mayoría de las fuentes no los tiene."""
+    hay = [{round(c["chapterNumber"], 3) for c in caps} for caps in todos]
+    malos = set()
+    for caps, nums in zip(todos, hay):
+        rachas = {}                                                     # {decimales: [[enteros seguidos que los tienen], …]}
+        for n in sorted(x for x in nums if x >= 0 and x != int(x) and int(x) in nums):
+            r = rachas.setdefault(round(n - int(n), 3), [])
+            if r and r[-1][-1] == int(n) - 1:
+                r[-1].append(int(n))
+            else:
+                r.append([int(n)])
+        de_mas = {round(e + resto, 3) for resto, r in rachas.items() if max(map(len, r)) >= RACHA for x in r if len(x) > 1 for e in x}
+        for c in caps:
+            n = round(c["chapterNumber"], 3)
+            if n in de_mas and 2 * sum(n in x for x in hay) < sum(int(n) in x for x in hay):
+                malos.add(c["id"])
+    return malos
+
+
 def plan_serie(serie, refrescar=True):
-    """Devuelve (deseados, a_borrar): por número, el capítulo de la fuente de más prioridad."""
-    fallidos = set(serie.get("fallidos", []))
+    """Devuelve (deseados, a_borrar): por número, el capítulo de la fuente de más prioridad. Entre las
+    latinoamericanas gana el que ya está en disco: solo lo sustituye el de España."""
+    malos = {int(i): x for i, x in serie.get("descartados", {}).items() if en_espera(x)}
+    fallidos = {int(i) for i, x in serie.get("fallidos", {}).items() if en_espera(x)} | set(malos)
     descartar = set(serie.get("descartar", []))   # números que cubre otra versión (p. ej. un tomo único sin censura)
     orden = serie["espana"] + serie["latam"]
     with ThreadPoolExecutor(6) as ex:
         todos = [marcar_sin_censura(c) for c in ex.map(lambda m: capitulos(m["id"], refrescar), orden)]
-    erroneos = numeros_erroneos(todos)
-    fallidos |= erroneos
+    fuera = []            # los que no tienen sitio en la numeración de la serie
+    contexto = []
+    for i, m in enumerate(orden):
+        for c in todos[i]:
+            c["_n"] = numero_en(serie, m, c)
+        contexto.append([c if c["_n"] is None else c | {"chapterNumber": c["_n"]} for c in todos[i]])
+        fuera += [(c, m) for c in todos[i] if c["_n"] is None]
+        todos[i] = [c for c in contexto[i] if c["_n"] is not None]
+    erroneos = numeros_erroneos(contexto)
+    fallidos |= erroneos | {i for i in otras_versiones(todos) if i not in serie.get("aceptados", [])}
     deseado = {}          # número -> (capítulo, manga)
     sin_numero = []
-    # Primero las versiones sin censura (de cualquier fuente, por prioridad); luego el resto.
-    for solo_sc in (True, False):
+    # Primero las versiones sin censura (de cualquier fuente, por prioridad); luego el resto y, si un número
+    # solo está en un archivo con varios capítulos seguidos, ese.
+    for solo_sc, varios in ((True, False), (False, False), (False, True)):
+        antes = set(deseado)
         for prio, (m, caps) in enumerate(zip(orden, todos)):
+            latina = prio >= len(serie["espana"])
             for c in unicos([c for c in caps if c["id"] not in fallidos]):
-                if solo_sc and not c.get("_sc"):
+                if solo_sc and not c.get("_sc") or varios != bool(VARIOS.search(c.get("name") or "")):
                     continue
                 n = c["chapterNumber"]
                 if n in descartar:
@@ -271,21 +448,26 @@ def plan_serie(serie, refrescar=True):
                         sin_numero.append((c, m))
                 elif n not in deseado:
                     deseado[n] = (c, m)
+                elif latina and n not in antes and c["isDownloaded"] and not deseado[n][0]["isDownloaded"] and deseado[n][1] in serie["latam"]:
+                    deseado[n] = (c, m)
     ids_deseados = {c["id"] for c, _ in deseado.values()} | {c["id"] for c, _ in sin_numero}
     # Con «descartar», la fuente principal trae la obra completa: lo descartado se borra cuando ya está en disco.
-    completa_en_disco = bool(todos and todos[0]) and all(c["isDownloaded"] for c in todos[0] if c["id"] not in fallidos)
+    completa_en_disco = bool(todos and todos[0]) and all(c["isDownloaded"] for c in unicos([c for c in todos[0] if c["id"] not in fallidos]))
     a_borrar = []
     for m, caps in zip(orden, todos):
         for c in caps:
             n = c["chapterNumber"]
-            if c["isDownloaded"] and (c["id"] in erroneos or (n in descartar and completa_en_disco)):
+            if c["isDownloaded"] and (c["id"] in erroneos or (n in descartar and completa_en_disco)
+                                      or malos.get(c["id"], {}).get("motivo") in ("repetido", "idioma", "otra obra")):
                 a_borrar.append((c, m))
                 continue
             if not c["isDownloaded"] or c["id"] in ids_deseados or n < 0:
                 continue
             d = deseado.get(n)
             if d and d[0]["isDownloaded"]:   # solo si la versión buena ya está en disco
-                a_borrar.append((c, m))
+                a_borrar.append((c | {"_sustituido": True}, m))
+    if all(c["isDownloaded"] for c, _ in deseado.values()):     # y estos, cuando no falte nada por bajar
+        a_borrar += [(c, m) for c, m in fuera if c["isDownloaded"]]
     return list(deseado.values()) + sin_numero, a_borrar
 
 
@@ -294,6 +476,10 @@ AVISAR_NOVEDADES = False   # solo en la sincronización periódica
 
 def sincronizar_serie(serie, encolados, simular=False, refrescar=True, descargar=True):
     deseados, a_borrar = plan_serie(serie, refrescar)
+    # Lo que se cambia por otra versión no se borra hasta que la nueva está revisada: si saliera mala, haría falta la que había.
+    # Al terminar, revisar-capitulos.py vuelve a pasar por aquí
+    if any(c.get("_sustituido") for c, _ in a_borrar) and sin_revisar(set(ids_de(serie))):
+        a_borrar = [(c, m) for c, m in a_borrar if not c.get("_sustituido")]
     faltan = [(c, m) for c, m in deseados if not c["isDownloaded"] and c["id"] not in encolados]
     por_fuente = Counter(m["fuente"] for c, m in faltan)
     borrar_fuente = Counter(m["fuente"] for c, m in a_borrar)
@@ -305,33 +491,81 @@ def sincronizar_serie(serie, encolados, simular=False, refrescar=True, descargar
     print(resumen, flush=True)
     if simular:
         return 0
-    if faltan and descargar and AVISAR_NOVEDADES:
-        esp = sum(1 for c, m in faltan if m["fuente"].endswith(" ES"))
-        avisar(f"🆕 {serie['titulo']}: {len(faltan)} capítulos en camino" + (f" ({esp} en español de España)" if esp else ""))
+    nuevos = [(c, m) for c, m in faltan if str(c["id"]) not in {**serie.get("fallidos", {}), **serie.get("descartados", {})}]
+    if nuevos and descargar and AVISAR_NOVEDADES:
+        esp = sum(1 for c, m in nuevos if m["fuente"].endswith(" ES"))
+        avisar(f"🆕 {serie['titulo']}: {len(nuevos)} capítulos en camino" + (f" ({esp} en español de España)" if esp else ""))
     if a_borrar and AVISAR_NOVEDADES:
         avisar(f"🧹 {serie['titulo']}: {len(a_borrar)} capítulos repetidos o mal numerados retirados")
     if faltan and descargar:
         gql("mutation($ids:[Int!]!){enqueueChapterDownloads(input:{ids:$ids}){clientMutationId}}", {"ids": [c["id"] for c, _ in faltan]})
-    if a_borrar:
-        gql("mutation($ids:[Int!]!){deleteDownloadedChapters(input:{ids:$ids}){clientMutationId}}", {"ids": [c["id"] for c, _ in a_borrar]})
+    for i in range(0, len(a_borrar), 25):       # por tandas: Suwayomi tarda, y con muchos a la vez se agotaba el tiempo
+        gql("mutation($ids:[Int!]!){deleteDownloadedChapters(input:{ids:$ids}){clientMutationId}}",
+            {"ids": [c["id"] for c, _ in a_borrar[i:i + 25]]}, timeout=300)
     return len(faltan) if descargar else 0
 
 
 def revisar_fallos(est):
-    """Capítulos en ERROR: se marcan como fallidos y se sacan de la cola; en la siguiente pasada
-    se pide ese número a la siguiente fuente de la lista."""
+    """Capítulos en ERROR: se apartan unos días y se sacan de la cola; mientras tanto se pide ese
+    número a la siguiente fuente de la lista. Antes era para siempre: una fuente caída un rato (o la
+    de España) no se volvía a usar para esos capítulos."""
     q = cola()
     malos = [x for x in q if x["state"] == "ERROR"]
     for x in malos:
         for s in est["series"]:
             if x["chapter"]["mangaId"] in ids_de(s):
-                s.setdefault("fallidos", [])
-                if x["chapter"]["id"] not in s["fallidos"]:
-                    s["fallidos"].append(x["chapter"]["id"])
+                apartar(s.setdefault("fallidos", {}), x["chapter"]["id"])
     if malos:
         gql("mutation($ids:[Int!]!){dequeueChapterDownloads(input:{ids:$ids}){clientMutationId}}", {"ids": [x["chapter"]["id"] for x in malos]})
-        avisar(f"⚠️ {len(malos)} capítulos no se pudieron descargar: se pedirán a la siguiente fuente")
+        avisar(f"⚠️ {len(malos)} capítulos no se pudieron descargar: se pedirán a la siguiente fuente y se volverán a intentar")
     return {x["chapter"]["id"] for x in q if x["state"] != "ERROR"}
+
+
+REINTENTOS = os.path.join(BASE, ".reintentos.json")
+
+
+def reintentar_errores(tanda=12, maximo=4):
+    """(tareas.py, cada 5 min) Vuelve a pedir lo que ha fallado, unos pocos de cada fuente cada vez: casi siempre es que
+    nos frena por pedir muy seguido. Antes se quedaba en error hasta la sincronización, que puede tardar seis horas. Lo que
+    falle [maximo] veces se aparta y se pide a la siguiente fuente."""
+    q = cola()
+    malos = [x["chapter"] for x in q if x["state"] == "ERROR"]
+    if not malos:
+        return
+    try:
+        with open(REINTENTOS) as f:
+            veces = json.load(f)
+    except Exception:
+        veces = {}
+    en_cola = {str(x["chapter"]["id"]) for x in q}
+    veces = {i: n for i, n in veces.items() if i in en_cola}
+    otra, por = [], Counter()
+    for c in sorted(malos, key=lambda c: c["chapterNumber"]):
+        if veces.get(str(c["id"]), 0) < maximo and por[c["mangaId"]] < tanda:
+            por[c["mangaId"]] += 1
+            veces[str(c["id"])] = veces.get(str(c["id"]), 0) + 1
+            otra.append(c["id"])
+    with open(REINTENTOS + ".tmp", "w") as f:
+        json.dump(veces, f)
+    os.replace(REINTENTOS + ".tmp", REINTENTOS)
+    if otra:
+        gql("mutation($ids:[Int!]!){dequeueChapterDownloads(input:{ids:$ids}){clientMutationId}}", {"ids": otra})
+        gql("mutation($ids:[Int!]!){enqueueChapterDownloads(input:{ids:$ids}){clientMutationId}}", {"ids": otra})
+        arrancar_descargas()
+        print(time.strftime("%F %T"), f"{len(otra)} capítulos que habían fallado, pedidos otra vez", flush=True)
+    elif malos:
+        with open(os.path.join(BASE, ".manga.lock"), "w") as candado:
+            try:
+                fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:             # ya se hará a la próxima
+                return
+            est = leer_estado()
+            encolados = revisar_fallos(est)
+            de = {c["mangaId"] for c in malos}
+            if sum(sincronizar_serie(s, encolados, refrescar=False) for s in est["series"] if de & set(ids_de(s))):
+                arrancar_descargas()
+            guardar_estado(est)
+        enviar_avisos()
 
 
 # ---------------------------------------------------------------- avisos y mantenimiento
@@ -374,6 +608,8 @@ def actualizar_extensiones():
         except Exception:
             malas.append(e["name"])
     if hechas:
+        if os.path.exists(CAIDAS):          # puede que alguna ya funcione
+            os.remove(CAIDAS)
         avisar("🔄 Extensiones actualizadas: " + ", ".join(sorted(set(hechas))))
     if malas:
         avisar("⚠️ No se pudieron actualizar: " + ", ".join(sorted(set(malas))))
@@ -390,22 +626,65 @@ def escapar(t):
     return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def reescribir_comicinfo(ruta, xml):
+def reescribir_cbz(ruta, xml=None, quitar=()):
+    """Cambia la ficha de un capítulo, o le quita páginas."""
     st = os.stat(ruta)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(ruta), suffix=".tmp")
     os.close(fd)
     with zipfile.ZipFile(ruta) as zin, zipfile.ZipFile(tmp, "w") as zout:
         for it in zin.infolist():
-            datos = xml.encode("utf-8") if it.filename == "ComicInfo.xml" else zin.read(it.filename)
+            if it.filename in quitar:
+                continue
+            datos = zin.read(it.filename)
+            if it.filename == "ComicInfo.xml":
+                datos = xml.encode("utf-8") if xml else re.sub(rb"<PageCount>(\d+)</PageCount>", lambda m: b"<PageCount>%d</PageCount>" % (int(m[1]) - len(quitar)), datos)
             zout.writestr(it, datos)
     os.chown(tmp, st.st_uid, st.st_gid)
     os.chmod(tmp, st.st_mode)
     os.replace(tmp, ruta)
 
 
+def nombre_valido(t):
+    """Como nombra Suwayomi las carpetas y los archivos: sin los signos que no admite FAT."""
+    return re.sub(r'[\x00-\x1f"*/:<>?\\|\x7f]', "_", t.strip(". "))[:240] or "(invalid)"
+
+
+def carpeta_de(fuente):
+    """La carpeta de los mangas en la que Suwayomi guarda lo de esa fuente."""
+    return nombre_valido(f"{fuente['name']} ({fuente['lang'].upper()})")
+
+
+def capitulos_y_rutas(manga_id, solo_bajados=False):
+    """Los capítulos de una ficha con el archivo que tiene (o tendría) cada uno, en «ruta», desde la carpeta de los mangas.
+    El enlace no sirve para reconocerlos: cambia cuando la fuente cambia de dominio."""
+    d = gql("query($i:Int!){manga(id:$i){title source{name lang}} chapters(condition:{mangaId:$i%s}){nodes{id chapterNumber name scanlator isDownloaded}}}"
+            % (",isDownloaded:true" if solo_bajados else ""), {"i": manga_id})
+    f, caps = d["manga"], marcar_sin_censura(d["chapters"]["nodes"])
+    carpeta = os.path.join(carpeta_de(f["source"]), nombre_valido(f["title"])) if f and f["source"] else "?"
+    for c in caps:
+        c["ruta"] = os.path.join(carpeta, nombre_valido((c["scanlator"] + "_" if c["scanlator"] else "") + c["name"]) + ".cbz")
+    return caps
+
+
+def numerados(est):
+    """{ruta: (número, título o None)} de los capítulos en disco de las series con «numeracion» en series.json."""
+    res = {}
+    for s in est["series"]:
+        titulos = s.get("numeracion", {}).get("titulos", {})
+        for m in s["espana"] + s["latam"] if s.get("numeracion") else ():
+            for c in capitulos_y_rutas(m["id"], solo_bajados=True):
+                n = numero_en(s, m, c)
+                if n is not None:
+                    res[c["ruta"]] = (n, titulos.get(str(c["id"])) or (f"Capítulo {n:g}" if n != c["chapterNumber"] else None))
+    return res
+
+
 def unificar_series(est):
     """Pone en el ComicInfo de cada CBZ el título común de la serie para que Kavita
-    junte en una sola serie los capítulos de distintas fuentes."""
+    junte en una sola serie los capítulos de distintas fuentes, y el número que tiene en ella."""
+    puestos = numerados(est)
+    con_numeros = {normalizar(m["titulo"]) for s in est["series"] if s.get("numeracion") for m in s["espana"] + s["latam"]}
+    firma = json.dumps(sorted(puestos.items()))
     mapa = {}
     for s in est["series"]:
         for m in s["espana"] + s["latam"]:
@@ -414,10 +693,11 @@ def unificar_series(est):
     if os.path.exists(CACHE_CI):
         with open(CACHE_CI) as f:
             cache = json.load(f)
+    releer = con_numeros if cache.get("numeracion") != firma else set()
     cambiados = 0
     for ruta in glob.glob(os.path.join(BIBLIO, "*", "*", "*.cbz")):
         mt = os.path.getmtime(ruta)
-        if cache.get(ruta) == mt and not SIN_CENSURA.search(os.path.basename(ruta)):
+        if cache.get(ruta) == mt and not SIN_CENSURA.search(os.path.basename(ruta)) and normalizar(os.path.basename(os.path.dirname(ruta))) not in releer:
             continue
         try:
             with zipfile.ZipFile(ruta) as z:
@@ -429,23 +709,42 @@ def unificar_series(est):
                 if bueno and escapar(bueno) != m.group(1):
                     nuevo = nuevo.replace(m.group(0), f"<Series>{escapar(bueno)}</Series>")
             t, num = re.search(r"<Title>(.*?)</Title>", nuevo, re.S), re.search(r"<Number>(.*?)</Number>", nuevo, re.S)
-            if t and num:
+            puesto = puestos.get(os.path.relpath(ruta, BIBLIO))
+            if puesto and t and num:
+                nuevo = nuevo.replace(num.group(0), f"<Number>{puesto[0]:g}</Number>")
+                if puesto[1]:
+                    nuevo = nuevo.replace(t.group(0), f"<Title>{escapar(puesto[1])}</Title>")
+            elif t and num:
                 c = marcar_sin_censura([{"name": t.group(1), "chapterNumber": float(num.group(1) or -1)}])[0]
                 if c.get("_sc") and c["chapterNumber"] != float(num.group(1) or -1):
                     real = c["chapterNumber"]
                     nuevo = nuevo.replace(num.group(0), f"<Number>{int(real) if real == int(real) else real}</Number>")
             if nuevo != xml:
-                reescribir_comicinfo(ruta, nuevo)
+                reescribir_cbz(ruta, nuevo)
                 cambiados += 1
                 mt = os.path.getmtime(ruta)
         except Exception:
             pass
         cache[ruta] = mt
-    cache = {k: v for k, v in cache.items() if os.path.exists(k)}
+    cache = {k: v for k, v in cache.items() if os.path.exists(k)} | {"numeracion": firma}
     with open(CACHE_CI, "w") as f:
         json.dump(cache, f)
     if cambiados:
         print(f"ComicInfo corregido en {cambiados} capítulos")
+
+
+def unificar_antes_de_escanear(espera=60):
+    """(kavita-escanear.py) Lo recién bajado lleva el título que le da cada fuente: si Kavita lo ve así, «Kimetsu no Yaiba» y
+    «Demon Slayer: Kimetsu no Yaiba» son dos series hasta la próxima sincronización."""
+    with open(os.path.join(BASE, ".manga.lock"), "w") as candado:
+        for _ in range(espera):
+            try:
+                fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                unificar_series(leer_estado())
+                return True
+            except BlockingIOError:
+                time.sleep(1)
+    return False
 
 
 def adoptar_sueltas(est):
@@ -582,56 +881,106 @@ def _post_json(url, datos, timeout=15):
         return json.load(r)
 
 
-def titulos_alternativos(texto):
-    """Otros títulos de la obra (sobre todo el romaji, que es como la nombran las fuentes), para poder
-    escribirla en inglés o en español. Primero AniList; si no reconoce el texto, MangaUpdates
-    (que conoce muchos títulos en español). Sin red o sin coincidencia clara devuelve []."""
-    n = normalizar(texto)
-    palabras = set(n.split())
-    alternativas = []
+def obra_buscada(texto, media):
+    """De lo que encuentra AniList, la obra que se busca: la que se llama así y, entre varias, la más conocida. Antes se
+    cogía la primera: «demon slayer» era un manga para adultos en vez de Kimetsu no Yaiba."""
+    palabras = set(normalizar(texto).split())
+
+    def puntos(m):
+        conocidos = [t for t in [m["title"]["romaji"], m["title"]["english"], *m["synonyms"]] if t]
+        igual = max((parecido(texto, t) for t in conocidos), default=0)
+        if igual < 0.75 and not (palabras and any(palabras <= set(normalizar(t).split()) for t in conocidos)):
+            return 0
+        return (m["popularity"] or 1) * (20 if igual >= 0.97 else 3 if igual >= 0.75 else 1) * (0.3 if m["isAdult"] else 1)
+
+    mejor = max(media, key=puntos, default=None)
+    return mejor if mejor and puntos(mejor) > 0 else None
+
+
+def de_anilist(texto):
+    q = "query($s:String){Page(perPage:20){media(search:$s,type:MANGA,format_not:NOVEL){title{romaji english} synonyms popularity isAdult}}}"
     try:
-        q = "query($s:String){Page(perPage:1){media(search:$s,type:MANGA){title{romaji english} synonyms}}}"
-        media = _post_json("https://graphql.anilist.co", {"query": q, "variables": {"s": texto}})["data"]["Page"]["media"]
-        if media:
-            m = media[0]
-            conocidos = [m["title"]["romaji"], m["title"]["english"]] + m["synonyms"]
-            if any(t and parecido(texto, t) >= 0.75 for t in conocidos):
-                alternativas += [m["title"]["romaji"], m["title"]["english"]]
+        return obra_buscada(texto, _post_json("https://graphql.anilist.co", {"query": q, "variables": {"s": texto}})["data"]["Page"]["media"])
     except Exception as e:
         print(f"(AniList no responde: {str(e)[:80]})", flush=True)
-    if not alternativas:
-        try:
-            for r in _post_json("https://api.mangaupdates.com/v1/series/search", {"search": texto, "perpage": 3})["results"]:
-                if parecido(texto, r["hit_title"]) >= 0.85:
-                    alternativas.append(r["record"]["title"])
-                    break
-        except Exception as e:
-            print(f"(MangaUpdates no responde: {str(e)[:80]})", flush=True)
+
+
+def de_mangaupdates(texto):
+    """El título de la obra que mejor encaja en MangaUpdates, que conoce muchos títulos en español y admite erratas."""
+    def encaja(t):
+        """El parecido con el título o con un trozo de él: «frieran» es «Frieren» dentro de «Sousou no Frieren»."""
+        n, t = normalizar(texto).split(), normalizar(t).split()
+        trozos = [" ".join(t[i:i + len(n)]) for i in range(len(t) - len(n) + 1)] if len(" ".join(n)) >= 6 else []
+        return max([parecido(texto, " ".join(t))] + [0.98 * parecido(texto, x) for x in trozos])
+
+    try:
+        r = _post_json("https://api.mangaupdates.com/v1/series/search", {"search": texto, "perpage": 15})["results"]
+    except Exception as e:
+        print(f"(MangaUpdates no responde: {str(e)[:80]})", flush=True)
+        return None
+    r = [(encaja(x["hit_title"]), x["record"]["title"]) for x in r if x["record"].get("type") not in ("Novel", "Doujinshi", "Artbook")]
+    mejor = max(r, key=lambda x: x[0], default=(0, None))
+    return re.sub(r"\s*\([^)]*\)$", "", mejor[1]) if mejor[0] >= 0.84 else None       # «Jigokuraku (KAKU Yuuji)»: lleva el autor
+
+
+def titulos_alternativos(texto):
+    """(otros títulos con los que buscarla, todos los que se le conocen) de la obra que se busca, para poder escribirla en
+    inglés, en español, a medias o con erratas. Primero AniList; si no reconoce el texto, MangaUpdates, y con el título que
+    dé, otra vez AniList para tener los demás. Sin red o sin coincidencia clara devuelve dos listas vacías.
+    Los conocidos son para reconocer sus fichas: en España, Kimetsu no Yaiba es «Demon Slayer: Kimetsu no Yaiba», y buscando
+    «demon slayer» no contaba como la misma obra."""
+    palabras = set(normalizar(texto).split())
+    titulos, otros = [], []
+    m = de_anilist(texto)
+    if not m and (t := de_mangaupdates(texto)):
+        titulos = [t]
+        m = de_anilist(t)
+        if m and not any(x and mismo_titulo(t, x) for x in [m["title"]["romaji"], m["title"]["english"], *m["synonyms"]]):
+            m = None
+    if m:
+        titulos, otros = [m["title"]["romaji"], m["title"]["english"]], titulos + m["synonyms"]
     # Solo merecen otra búsqueda los títulos que no contienen ya todas las palabras buscadas
-    res = []
-    for t in alternativas:
-        if t and not palabras <= set(normalizar(t).split()) and normalizar(t) not in {normalizar(x) for x in res}:
-            res.append(t)
-    return res[:2]
+    buscar = []
+    for t in titulos:
+        if t and not palabras <= set(normalizar(t).split()) and normalizar(t) not in {normalizar(x) for x in buscar}:
+            buscar.append(t)
+    # De los sinónimos, ni las siglas ni los que están en otro alfabeto (sin letras latinas, todos serían iguales)
+    return buscar[:2], [t for t in titulos if t and normalizar(t)] + [t for t in otros if len(normalizar(t)) >= 5]
 
 
 def buscar_todo(titulo, alternativos=True):
     """Busca en todas las fuentes por el título y por sus títulos alternativos. Cada resultado se
-    puntúa con el título (de los buscados) al que más se parece. Devuelve (resultados, títulos)."""
-    titulos = [titulo] + (titulos_alternativos(titulo) if alternativos else [])
-    if len(titulos) > 1:
-        print("También se conoce como: " + " · ".join(f"«{t}»" for t in titulos[1:]), flush=True)
-    fs = fuentes()
-    print(f"Buscando «{titulo}» en {len(fs)} fuentes en español…", flush=True)
-    trabajos = [(f, t) for t in titulos for f in fs]
-    with ThreadPoolExecutor(min(12 * len(titulos), 24)) as ex:
-        lotes = list(ex.map(lambda ft: buscar_en(*ft), trabajos))
+    puntúa con el título (de los conocidos) al que más se parece. Devuelve (resultados, títulos
+    buscados, títulos conocidos)."""
+    buscar, conocidos = titulos_alternativos(titulo) if alternativos else ([], [])
+    if buscar:
+        print("También se conoce como: " + " · ".join(f"«{t}»" for t in buscar), flush=True)
+    todas = fuentes()
+    fs = en_pie(todas)
+    print(f"Buscando «{titulo}» en {len(fs)} fuentes en español…"
+          + (f" (sin contar {len(todas) - len(fs)} que llevan días sin responder)" if len(fs) < len(todas) else ""), flush=True)
+
+    def en_todas(titulos):
+        with ThreadPoolExecutor(24) as ex:
+            return [r for lote in ex.map(lambda f: buscar_en(f, *titulos), fs) for r in lote]
+
+    res = en_todas([titulo] + buscar)
+    anotar_caidas(fs)
+    if alternativos and not conocidos:
+        # Nadie conoce ese título. ¿Es una errata de algo que sí han encontrado las fuentes? («one peace» → One Piece)
+        t = max((m["title"] for _, m, _ in res if mismo_titulo(titulo, m["title"])), key=lambda t: parecido(titulo, t), default=None)
+        if t and normalizar(t) != normalizar(titulo):
+            buscar, conocidos = titulos_alternativos(t)
+            buscar, conocidos = [t] + buscar, [t] + conocidos
+            print("¿Querías decir " + " · ".join(f"«{x}»" for x in buscar) + "?", flush=True)
+            res += en_todas(buscar)
+    conocidos = [titulo] + conocidos
     mejor = {}
-    for f, m, _ in (r for lote in lotes for r in lote):
-        p = max(parecido(t, m["title"]) for t in titulos)
+    for f, m, _ in res:
+        p = max(parecido(t, m["title"]) for t in conocidos)
         if m["id"] not in mejor or p > mejor[m["id"]][2]:
             mejor[m["id"]] = (f, m, p)
-    return list(mejor.values()), titulos
+    return list(mejor.values()), [titulo] + buscar, conocidos
 
 
 MARCA_JSON = "@@CANDIDATOS@@ "
@@ -710,10 +1059,13 @@ def serie_existente(est, titulos):
     return None
 
 
-def candidatos(titulo, umbral=0.5, como_json=False, maximo=30):
+DE_FANS = re.compile(r"doujin|\bdj\b|fan[- ]?colou?red", re.I)
+
+
+def candidatos(titulo, umbral=0.5, como_json=False, maximo=36):
     """Fichas encontradas para que el usuario elija la buena (manga-add --candidatos).
     Solo lee: no toca series.json ni la biblioteca."""
-    res, titulos = buscar_todo(titulo)
+    res, titulos, conocidos = buscar_todo(titulo)
     palabras = [set(normalizar(t).split()) for t in titulos]
 
     def nota(r):
@@ -721,42 +1073,58 @@ def candidatos(titulo, umbral=0.5, como_json=False, maximo=30):
         # qué parte de las palabras buscadas aparece en el título de la ficha.
         tit = set(normalizar(r[1]["title"]).split())
         cubiertas = max(len(p & tit) / max(len(p), 1) for p in palabras)
-        return max(r[2], 0.5 + 0.45 * cubiertas)
+        de_fans = DE_FANS.search(r[1]["title"]) and not DE_FANS.search(titulo)      # hay fuentes con cientos, casi todos sin capítulos
+        return max(r[2], 0.5 + 0.45 * cubiertas) - (0.3 if de_fans else 0)
 
     guardar_cache_candidatos(titulo, titulos, res)
-    cand = sorted([(f, m, nota((f, m, p))) for f, m, p in res], key=lambda r: -r[2])
+    # A igual parecido, antes las de España: la lista se corta y con títulos muy comunes se quedaban fuera
+    cand = sorted([(f, m, nota((f, m, p))) for f, m, p in res], key=lambda r: (-r[2], r[0]["id"] not in ESPANA))
     cand = [r for r in cand if r[2] >= umbral][:maximo]
     print(f"Contando los capítulos de {len(cand)} fichas…", flush=True)
     limpiar_portadas()
     with ThreadPoolExecutor(8) as ex:
-        caps = list(ex.map(lambda r: unicos(capitulos(r[1]["id"])), cand))
+        caps = list(ex.map(lambda r: unicos(capitulos(r[1]["id"], timeout=40)), cand))
         list(ex.map(lambda r: bajar_portada(r[1]), cand))
     est = leer_estado()
     mias = {i: s["titulo"] for s in est["series"] for i in ids_de(s)}
     lista = [{"id": m["id"], "titulo": m["title"], "fuente": f["name"], "espana": f["id"] in ESPANA,
-              "capitulos": len(c), "parecido": round(p, 2),
+              "capitulos": len(c), "enteros": -cuantos(c)[0], "parecido": round(p, 2),
               "portada": os.path.exists(os.path.join(PORTADAS, str(m["id"]))),
               "tienes": mias.get(m["id"]) or (s["titulo"] if (s := serie_existente(est, [m["title"]])) else "")}
              for (f, m, p), c in zip(cand, caps) if c]
-    # Mismo título juntos (la obra con más capítulos antes); dentro, España y luego más capítulos
-    obra = lambda x: normalizar(x["titulo"])
+    # Mismo título juntos (la obra con más capítulos antes); dentro, España y luego más capítulos (sin contar los sueltos)
+    propios = {normalizar(t) for t in conocidos}    # la que se busca, se llame en cada fuente en japonés, en inglés o en español
+    obra = lambda x: "" if normalizar(x["titulo"]) in propios else normalizar(x["titulo"])
     nota_obra, caps_obra = {}, {}
     for x in lista:
         nota_obra[obra(x)] = max(nota_obra.get(obra(x), 0), x["parecido"])
-        caps_obra[obra(x)] = max(caps_obra.get(obra(x), 0), x["capitulos"])
-    lista.sort(key=lambda x: (-nota_obra[obra(x)], -caps_obra[obra(x)], obra(x), not x["espana"], -x["capitulos"]))
+        caps_obra[obra(x)] = max(caps_obra.get(obra(x), 0), x["enteros"])
+    lista.sort(key=lambda x: (-nota_obra[obra(x)], -caps_obra[obra(x)], obra(x), not x["espana"], -x["enteros"], x["capitulos"]))
+    for x in lista:
+        x["obra"] = next(y["titulo"] for y in lista if obra(y) == obra(x))      # para que la web no la separe por sus títulos
     if not lista:
         print("No se ha encontrado nada con capítulos disponibles.")
     else:
         print(f"\nCandidatos para «{titulo}»:")
         for i, x in enumerate(lista, 1):
-            print(f"  {i:2}. {x['titulo']} [{x['fuente']}{' ES' if x['espana'] else ''}] · {x['capitulos']} capítulos"
+            print(f"  {i:2}. {x['titulo']} [{x['fuente']}{' ES' if x['espana'] else ''}] · {en_texto(x['enteros'], x['capitulos'])}"
                   f" · {'España' if x['espana'] else 'Latinoamérica'} · parecido {x['parecido']:.2f} · id {x['id']}"
                   + (f" · 📚 ya la tienes («{x['tienes']}»)" if x["tienes"] else ""))
         print(f"\nPara añadir uno: manga-add --elegir ID \"{titulo}\"")
     if como_json:
         print(MARCA_JSON + json.dumps(lista, ensure_ascii=False), flush=True)
     return lista
+
+
+def en_texto(enteros, total):
+    """«205 capítulos + 104 sueltos»: hay fuentes que suben cada extra tres veces, y el total engaña al comparar."""
+    return f"{enteros} capítulos" + (f" + {total - enteros} sueltos" if total > enteros else "")
+
+
+def cuantos(caps):
+    """Para ordenar fuentes: más capítulos enteros primero y, después, menos sueltos."""
+    enteros = {c["chapterNumber"] for c in caps if c["chapterNumber"] >= 0 and c["chapterNumber"] == int(c["chapterNumber"])}
+    return -len(enteros), len(caps) - len(enteros)
 
 
 def anadir(titulo, est, incluir=None, simular=False, solo_espana=False, fuente=None, umbral=0.8, descargar=True,
@@ -775,18 +1143,18 @@ def anadir(titulo, est, incluir=None, simular=False, solo_espana=False, fuente=N
         # Se reutiliza la búsqueda que acaba de hacer --candidatos (ahorra 20-60 s), puntuada ahora
         # contra el título de la ficha elegida (y sus otros títulos) para quedarse solo con esa obra.
         print("Usando la búsqueda de hace un momento (sin volver a preguntar a las fuentes)…", flush=True)
-        titulos = [titulo] + titulos_alternativos(titulo)
+        titulos = [titulo] + titulos_alternativos(titulo)[1]
         res = [(f, m, max(parecido(t, m["title"]) for t in titulos)) for f, m, _ in cache["res"]]
         refrescar = False   # los capítulos se acaban de pedir a las fuentes
     else:
-        res, titulos = buscar_todo(titulo)
+        res, _, titulos = buscar_todo(titulo)
     duplicada = serie_existente(est, titulos)
     if duplicada and incluir not in ids_de(duplicada):
         print(f"📚 Ya tienes «{duplicada['titulo']}» en la biblioteca: en vez de duplicarla, se amplía "
               "con las fuentes nuevas (se conservan las que ya tenía).", flush=True)
         if not incluir:
             incluir = ids_de(duplicada)[0]
-    cand = [r for r in res if r[2] >= umbral]
+    cand = [r for r in res if r[2] >= umbral and any(mismo_titulo(t, r[1]["title"]) for t in titulos)]
     if cand:
         tope = max(r[2] for r in cand)
         cand = [r for r in cand if r[2] >= tope - 0.05]
@@ -806,7 +1174,7 @@ def anadir(titulo, est, incluir=None, simular=False, solo_espana=False, fuente=N
             print(f"  {p:.2f}  {m['title']}  [{f['name']}]")
         fallar("no hay coincidencias claras; prueba «Elijo yo el candidato» o el título en romaji")
     with ThreadPoolExecutor(8) as ex:
-        caps = list(ex.map(lambda r: capitulos(r[1]["id"], refrescar=refrescar), cand))
+        caps = list(ex.map(lambda r: capitulos(r[1]["id"], refrescar=refrescar, timeout=60), cand))
     filas = {}
     for (f, m, p), c in zip(cand, caps):
         bajados = sum(ch["isDownloaded"] for ch in c)
@@ -822,14 +1190,15 @@ def anadir(titulo, est, incluir=None, simular=False, solo_espana=False, fuente=N
     if not filas:
         fallar("se encontró el título, pero ninguna fuente tiene capítulos disponibles")
     espana = sorted([x for x in filas if x[0]["id"] in ESPANA], key=lambda x: -len(x[3]))
-    # Latinoamericanas: primero las que ya tienen capítulos descargados (para no bajarlos dos veces)
-    resto = sorted([x for x in filas if x[0]["id"] not in ESPANA], key=lambda x: (x[4] == 0, -len(x[3]), -x[2]))
+    # Latinoamericanas: primero las que ya tienen capítulos descargados (para no bajarlos dos veces) y luego las que tienen
+    # más capítulos enteros; a igualdad, con menos sueltos (12.05, 12.1, 12.5…), que suelen ser el mismo extra repetido
+    resto = sorted([x for x in filas if x[0]["id"] not in ESPANA], key=lambda x: (x[4] == 0, *cuantos(x[3]), -x[2]))
     orden = espana + resto
     print("\nCandidatos:")
     for i, (f, m, p, c, b) in enumerate(orden, 1):
         etiqueta = "España" if f["id"] in ESPANA else "Latinoamérica"
         extra = f" · {b} ya descargados" if b else ""
-        print(f"  {i:2}. {m['title']} [{f['name']}] · {len(c)} capítulos · {etiqueta}{extra}")
+        print(f"  {i:2}. {m['title']} [{f['name']}] · {en_texto(-cuantos(c)[0], len(c))} · {etiqueta}{extra}")
     primera = extra = None
     if elegido and duplicada:
         extra = next(x for x in orden if x[1]["id"] == elegido)
@@ -846,25 +1215,44 @@ def anadir(titulo, est, incluir=None, simular=False, solo_espana=False, fuente=N
         grupo.insert(0, primera)
 
     print("\nProbando que las imágenes se descargan de verdad…", flush=True)
-    esp_ok = []
-    for x in espana:
-        if x[4] or descargable(x[3]):
-            esp_ok.append(x)
-        else:
-            print(f"  ✗ {x[0]['name']} (España): no deja descargar, se descarta")
-    lat_ok = []
-    if solo_espana and esp_ok and primera and primera in resto:
-        resto = [primera]   # «solo España», pero se respeta la ficha latinoamericana que has elegido
-    if not (solo_espana and esp_ok) or resto == [primera]:
-        for x in resto:
-            if len(lat_ok) >= MAX_LATAM and x is not extra:
-                continue   # la ficha elegida entra aunque se pase del límite
-            if x[4] or descargable(x[3]):
-                lat_ok.append(x)
-            else:
-                print(f"  ✗ {x[0]['name']}: no deja descargar, se descarta")
+    formato = {}
+
+    def que_descargan(filas, cuantas, limite=45):
+        """Las [cuantas] primeras que dejan descargar, y la ficha elegida aunque se pase. Se prueban varias a la vez."""
+        def prueba(x):
+            if x[4]:
+                return ""
+            if not descargable(x[3], limite):
+                return "no deja descargar"
+            formato[x[1]["id"]] = que_es(x[3])
+            return "es la novela, no el manga" if formato[x[1]["id"]] == "novela" else ""
+
+        bien = []
+        while filas and (len(bien) < cuantas or any(x is extra for x in filas)):
+            tanda = filas[:cuantas - len(bien) + 3] if len(bien) < cuantas else [extra]     # tres más, por si alguna falla
+            filas = [x for x in filas if not any(x is y for y in tanda)]
+            with ThreadPoolExecutor(8) as ex:
+                for x, pega in zip(tanda, ex.map(prueba, tanda)):
+                    if pega.startswith("es la novela") and elegido == x[1]["id"]:       # se respeta, pero que se sepa
+                        print(f"  ⚠️ {x[0]['name']}: {pega}", flush=True)
+                        pega = ""
+                    if pega:
+                        print(f"  ✗ {x[0]['name']}{' (España)' if x[0]['id'] in ESPANA else ''}: {pega}, se descarta", flush=True)
+                    elif len(bien) < cuantas or x is extra:
+                        bien.append(x)
+        return bien
+
+    esp_ok = que_descargan(espana, len(espana), 120)
+    if solo_espana and esp_ok:      # «solo España», pero se respeta la ficha latinoamericana que has elegido
+        resto = [primera] if primera and primera in resto else []
+    lat_ok = que_descargan(resto, MAX_LATAM)
+    # Si alguna lo tiene en páginas normales, las que las pegan en tiras van al final (en un webtoon todas son tiras)
+    tiras = [x for x in lat_ok if formato.get(x[1]["id"]) == "tiras" and x is not primera]
+    if tiras and len(tiras) < len(esp_ok + lat_ok) and not any(formato.get(x[1]["id"]) == "tiras" for x in esp_ok):
+        print("  ↓ Al final, porque pegan las páginas en tiras largas: " + ", ".join(x[0]["name"] for x in tiras), flush=True)
+        lat_ok = [x for x in lat_ok if not any(x is t for t in tiras)] + tiras
     if not esp_ok and not lat_ok:
-        fallar("ninguna fuente deja descargar las imágenes ahora mismo; prueba más tarde")
+        fallar("ninguna fuente tiene el manga y deja descargarlo ahora mismo; prueba más tarde")
     elegida = primera or extra
     if elegida and elegida not in esp_ok + lat_ok:
         print(f"⚠️ La ficha elegida ({elegida[0]['name']}) no deja descargar ahora; se usan las demás fuentes.")
@@ -873,7 +1261,7 @@ def anadir(titulo, est, incluir=None, simular=False, solo_espana=False, fuente=N
     serie = {"titulo": principal[1]["title"],
              "espana": [entrada(x[0], x[1]) for x in esp_ok],
              "latam": [entrada(x[0], x[1]) for x in lat_ok],
-             "fallidos": []}
+             "fallidos": {}}
     # Si alguna ficha ya pertenecía a otra serie, se funden (se conserva su título)
     nuevos = set(ids_de(serie))
     previas = [s for s in est["series"] if nuevos & set(ids_de(s))]
@@ -881,9 +1269,14 @@ def anadir(titulo, est, incluir=None, simular=False, solo_espana=False, fuente=N
         previas.insert(0, duplicada)   # misma obra con otro título: se funde con la que ya tenías
     if previas:
         serie["titulo"] = previas[0]["titulo"]
-        serie["fallidos"] = sorted({i for s in previas for i in s.get("fallidos", [])})
-        if any(s.get("fija") for s in previas):
-            serie["fija"] = True
+        for s in reversed(previas):
+            for k in PROPIO:
+                if k in s:
+                    serie[k] = serie.get(k, {}) | s[k] if isinstance(s[k], dict) else s[k]
+        # Y el orden de las que ya tenía (salvo si se ha elegido una): si cambiara, media serie pasaría a otra fuente
+        for grupo in ("espana", "latam") if not primera else ():
+            lugar = {m["id"]: i for i, m in enumerate(previas[0][grupo])}
+            serie[grupo].sort(key=lambda m: lugar.get(m["id"], len(lugar)))
         # Las fuentes que ya tenía y que esta búsqueda no ha encontrado se conservan
         for s in previas:
             for grupo in ("espana", "latam"):
@@ -954,6 +1347,31 @@ def apuntar_aviso(serie, n):
     _pendientes(lambda p: [x for x in p if x["titulo"] != serie["titulo"]] + [item])
 
 
+def sin_revisar(ids=None):
+    """Capítulos recién bajados (de esas fichas, o de todas) que revisar-capitulos.py aún no ha mirado. A las
+    dos horas se dan por buenos: si la revisión fallara, no debe retener la biblioteca."""
+    dirs = None
+    if ids is not None:
+        dirs = {normalizar(m["titulo"]) for s in leer_estado()["series"] for m in s["espana"] + s["latam"] if m["id"] in ids}
+    nuevos = {}
+    for ruta in glob.glob(os.path.join(BIBLIO, "*", "*", "*.cbz")):
+        try:
+            st = os.stat(ruta)
+        except FileNotFoundError:
+            continue
+        if time.time() - st.st_ctime < 7200 and (dirs is None or normalizar(os.path.basename(os.path.dirname(ruta))) in dirs):
+            nuevos[os.path.relpath(ruta, BIBLIO)] = st.st_size
+    bd = os.path.join(BASE, "revision.db")
+    if nuevos and os.path.exists(bd):
+        db = sqlite3.connect(f"file:{bd}?mode=ro", uri=True, timeout=30)
+        try:
+            vistos = {r for r, in db.execute("SELECT ruta FROM capitulo WHERE revisado IS NOT NULL")}
+        finally:
+            db.close()
+        return [r for r in nuevos if r not in vistos]
+    return []
+
+
 def comprobar_avisos():
     """(tareas.py, cada 5 min) Avisa por Telegram de las series recién añadidas cuya descarga ha
     terminado, tras lanzar el escaneo de Kavita para que ya aparezcan. Si hay capítulos en cola y el
@@ -967,7 +1385,7 @@ def comprobar_avisos():
         ids = set(p["ids"])
         mios = [x for x in d["queue"] if x["chapter"]["mangaId"] in ids]
         activos = [x for x in mios if x["state"] != "ERROR"]
-        if activos and time.time() - p["desde"] < 86400:
+        if (activos or sin_revisar(ids)) and time.time() - p["desde"] < 86400:
             seguir.append(p)
         else:
             hechos.append((p, len(activos), sum(1 for x in mios if x["state"] == "ERROR")))
@@ -976,7 +1394,7 @@ def comprobar_avisos():
     if not hechos:
         return
     try:
-        subprocess.run([sys.executable, os.path.join(APP, "kavita-escanear.py")], capture_output=True, timeout=120)
+        subprocess.run([sys.executable, os.path.join(APP, "kavita-escanear.py")], capture_output=True, timeout=900)      # antes unifica los títulos
     except Exception:
         pass
     for p, activos, errores in hechos:
@@ -1074,6 +1492,10 @@ def main():
             print(f"{s['id']:>20}  {s['name']} ({s['lang']})" + ("  · España" if s["id"] in ESPANA else ""))
         return
     if a.comprobar_avisos:   # tareas.py; no usa el candado general
+        try:
+            reintentar_errores()
+        except Exception as e:
+            print("No se han podido repetir las descargas que fallaron:", str(e)[:150], flush=True)
         comprobar_avisos()
         return
 
