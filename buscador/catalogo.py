@@ -165,6 +165,13 @@ def de_anilist(ident):
     return ficha_anilist(anilist(q, i=ident)["Media"])
 
 
+def de_varias(idents):
+    """{id: ficha} de las que estén en AniList, de cincuenta en cincuenta."""
+    q = "query($i:[Int]){Page(perPage:50){media(id_in:$i,type:MANGA){%s}}}" % CAMPOS
+    n = [int(i[2:]) for i in idents if i.startswith("al")]
+    return {x["id"]: x for k in range(0, len(n), 50) for x in map(ficha_anilist, anilist(q, i=n[k:k + 50])["Page"]["media"])}
+
+
 def ficha_mangaupdates(r, *titulos):
     generos = {g["genre"].lower() for g in r.get("genres") or []}
     autores = [a["name"].title() for a in r.get("authors") or []]

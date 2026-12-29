@@ -27,6 +27,8 @@ class Catalogos:
         self.preguntas.append(url.split("/")[2])
         if "anilist" in url:
             v = datos["variables"]
+            if isinstance(v.get("i"), list):
+                return {"data": {"Page": {"media": [m for m in self.anilist if m["id"] in v["i"]][:50]}}}
             if "i" in v:
                 return {"data": {"Media": next(m for m in self.anilist if m["id"] == v["i"])}}
             hay = {k: [m for m in self.anilist if any(c.normalizar(t) in c.normalizar(x or "") for x in (*m["title"].values(), *m["synonyms"]))] for k, t in v.items()}
@@ -156,6 +158,15 @@ class Ficha(ConCatalogos):
         x, dicho = self.callado(c.obra, "al53390")
         self.assertEqual(([141, 139], ["Shingeki no Kyojin", "Attack on Titan", "Ataque de titanes"]), (x["finales"], c.titulos(x)[0]))
         self.assertIn("MangaDex no responde", dicho)
+
+    def test_varias_a_la_vez(self):
+        muchas = [f"al{i}" for i in range(1, 61)]
+        for i in range(1, 61):
+            self.hay.media(i, f"Obra {i}")
+        self.assertEqual({i: f"Obra {i[2:]}" for i in muchas}, {i: x["titulo"] for i, x in c.de_varias([*muchas, "mu9", "al999"]).items()})
+        self.assertEqual(2, len(self.hay.preguntas), "AniList las da de cincuenta en cincuenta")
+        self.assertEqual({}, c.de_varias(["mu9"]))
+        self.assertEqual(2, len(self.hay.preguntas), "de las que no son suyas no se le pregunta")
 
     def test_lo_que_no_es_un_id_no_se_pide(self):
         for malo in ("", "53390", "al", "al1/../2", "xx1", "al1 mu2"):

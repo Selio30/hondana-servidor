@@ -583,6 +583,47 @@ class PorObra(Caso):
         self.assertEqual(1, len(self.est["series"]))
 
 
+class LasQueTerminan(Caso):
+    """Al sincronizar se mira si ha terminado alguna de las obras que seguían saliendo."""
+
+    def setUp(self):
+        self.hay = self.con_catalogos()
+        self.hay.media(1, "Sigue", estado="RELEASING")
+        self.hay.media(2, "Acaba", caps=12)
+        self.cambiar(capitulos=lambda i, refrescar=True, timeout=120: [cap(n, n) for n in range(1, 13)], AVISOS=[])
+
+    def serie(self, titulo, ident, estado="en curso", capitulos=None, **mas):
+        return {"titulo": titulo, "espana": [], "latam": [L1], "obra": {"id": ident, "estado": estado, "capitulos": capitulos}} | mas
+
+    def test_se_apunta_en_que_capitulo(self):
+        sin_obra = {"titulo": "Sin obra", "espana": [], "latam": []}
+        est = {"series": [self.serie("Sigue", "al1"), self.serie("Acaba", "al2"), self.serie("Ya estaba", "al3", "terminada", 3), sin_obra]}
+        _, dicho = self.callado(b.poner_al_dia_las_obras, est)
+        self.assertEqual([("en curso", None), ("terminada", 12), ("terminada", 3)], [(s["obra"]["estado"], s["obra"]["capitulos"]) for s in est["series"][:3]])
+        self.assertEqual(("Acaba: ahora está terminada\n", {"titulo": "Sin obra", "espana": [], "latam": []}), (dicho, sin_obra))
+
+    def test_cuenta_el_numero_que_tiene_en_la_serie(self):
+        """La fuente va uno por delante desde el 5: su 13 es el 12."""
+        self.cambiar(capitulos=lambda i, refrescar=True, timeout=120: [cap(n, n) for n in range(1, 14)])
+        est = {"series": [self.serie("Acaba", "al2", numeracion={"desfases": {"2": [{"desde": 5, "suma": -1}]}})]}
+        self.callado(b.poner_al_dia_las_obras, est)
+        self.assertEqual(12, est["series"][0]["obra"]["capitulos"])
+
+    def test_si_anilist_no_responde_se_queda_como_estaba_y_no_se_avisa(self):
+        self.cambiar(b.cat, pedir=mock.Mock(side_effect=OSError("sin red")))
+        est = {"series": [self.serie("Acaba", "al2")]}
+        _, dicho = self.callado(b.paso_seguro, "el estado de las obras", b.poner_al_dia_las_obras, est)
+        self.assertEqual(("en curso", []), (est["series"][0]["obra"]["estado"], b.AVISOS))
+        self.assertIn("AniList no responde", dicho)
+
+    def test_al_sincronizar_se_guarda(self):
+        guardado, nada = [], lambda *a: None
+        self.cambiar(AVISAR_NOVEDADES=False, actualizar_extensiones=nada, adoptar_sueltas=nada, revisar_fallos=nada, sincronizar_serie=lambda *a: 0, revisar_disco=nada,
+                     ordenar_biblioteca=nada, unificar_series=nada, guardar_estado=lambda est: guardado.append(json.dumps(est)))
+        self.callado(b.sincronizar, {"series": [self.serie("Acaba", "al2")]})
+        self.assertEqual({"id": "al2", "estado": "terminada", "capitulos": 12}, json.loads(guardado[-1])["series"][0]["obra"])
+
+
 class Anadir(Caso):
     """Al añadir «El último faro», que no está en los catálogos: cada fuente es {nombre: (título de su ficha, capítulos, formato)}; las que
     acaban en « ES» son de España. No se pueden comparar sus páginas."""

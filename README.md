@@ -26,7 +26,7 @@ Hondana ──► Buscador ──► Suwayomi ──► biblioteca/ ──► Ka
 2. El buscador la encuentra en tus fuentes en español y [escoge las mejores](#qué-obra-es-y-de-dónde-sale). Las que marques como de España van primero, y las demás rellenan los huecos.
 3. Suwayomi descarga los capítulos en `biblioteca/`, y [se revisan](#la-revisión-de-los-capítulos) antes de enseñarlos.
 4. Kavita los encuentra y la app los enseña, juntos en una sola serie aunque cada fuente la llame de una forma.
-5. Cada 6 horas se buscan capítulos nuevos y, cada noche, si alguna de tus series ha salido ya en una fuente de España.
+5. Cada 6 horas se buscan capítulos nuevos y se mira si alguna de tus series ha terminado. Cada noche, si alguna ha salido ya en una fuente de España.
 
 ## Requisitos
 

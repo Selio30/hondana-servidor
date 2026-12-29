@@ -31,7 +31,7 @@ Las fuentes no siempre numeran igual ni publican siempre traducido, así que una
                  revisar-capitulos.py; con --aceptar pasan a "aceptados" y ya no se vuelven a apartar)
   "descartar"    números que no hacen falta, los dé la fuente que los dé (extras que repiten otro capítulo)
   "fallidos"     los que no se pudieron descargar; se vuelven a intentar pasados unos días
-  "obra"         cuál es en los catálogos y, si se sabe, en qué capítulo acaba
+  "obra"         cuál es en los catálogos y, si ha terminado y se sabe, en qué capítulo acaba (se pone al día al sincronizar)
 """
 import argparse, base64, fcntl, functools, glob, importlib.util, io, json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.parse, urllib.request, zipfile
 from collections import Counter
@@ -911,6 +911,19 @@ def arrancar_descargas():
     return False
 
 
+def poner_al_dia_las_obras(est):
+    """Las que seguían saliendo pueden haber terminado. Se apunta en qué capítulo: los que vengan detrás son especiales, y la revisión
+    ya no los toma por incompletos. Si AniList no responde, será la próxima vez."""
+    abiertas = {s["obra"]["id"]: s for s in est["series"] if s.get("obra") and s["obra"]["estado"] not in ("terminada", "cancelada")}
+    for i, x in (cat.si_puede("AniList", cat.de_varias, abiertas) or {}).items():
+        serie = abiertas[i]
+        if x["estado"] and x["estado"] != serie["obra"]["estado"]:
+            topes = [max(enteros([c | {"chapterNumber": n} for c in capitulos(m["id"], False) if (n := numero_en(serie, m, c)) is not None]), default=0)
+                     for m in serie["espana"] + serie["latam"]]
+            serie["obra"] = {"id": i, "estado": x["estado"], "capitulos": cat.cuantos_son(cat.completa(x), topes)}
+            print(f"{serie['titulo']}: ahora está {x['estado']}", flush=True)
+
+
 def sincronizar(est, simular=False):
     global AVISAR_NOVEDADES
     try:
@@ -933,6 +946,7 @@ def sincronizar(est, simular=False):
             return
         caidas = sorted({m["fuente"] for s in est["series"] for m in s["espana"] + s["latam"][:1] if m["id"] in SIN_RESPUESTA})
         avisar_fuentes_caidas(est, caidas)
+        paso_seguro("el estado de las obras", poner_al_dia_las_obras, est)
         guardar_estado(est)
         paso_seguro("la revisión del disco", revisar_disco)
         paso_seguro("la ordenación de la biblioteca", ordenar_biblioteca, est["series"])
