@@ -18,7 +18,7 @@ configurado y siempre se ve con «docker compose logs tareas».
   revisar-capitulos --espana [serie]     busca en las fuentes de España las series que no las tienen (tareas.py, cada noche)
   revisar-capitulos --aceptar ID         da por bueno un capítulo apartado (su número sale en el aviso)
 """
-import collections, contextlib, fcntl, functools, importlib.util, io, os, re, subprocess, sys, time, zipfile
+import collections, contextlib, fcntl, importlib.util, io, os, re, subprocess, sys, time, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")      # ver huellas.py
@@ -201,6 +201,18 @@ def huellas_web(c, cuantas=10):
     return _huellas_web[c["id"]]
 
 
+def mismo(c, d):
+    """¿Son el mismo capítulo, por unas páginas de la web? None si no se puede saber."""
+    u, v = huellas_web(c), huellas_web(d)
+    if not u or not v or u.tira and v.tira:
+        return None
+
+    def parte(a, z):
+        n, de = h.comunes(a, z)
+        return n / de if de and n >= min(3, max(2, de)) else 0
+    return max(parte(u, v), parte(v, u)) >= MISMO
+
+
 # ---------------------------------------------------------------- una serie
 
 class Serie:
@@ -280,7 +292,8 @@ class Serie:
     def incompleto(self, x):
         if x.ilegibles:
             return [("descartar", x.c, "incompleto", "tiene páginas que no se abren")]
-        if x.n != int(x.n):
+        # Pasado el final de la obra, cada fuente numera los especiales a su manera: el 206 de Demon Slayer es uno en cada una
+        if x.n != int(x.n) or x.n > (self.s.get("obra", {}).get("capitulos") or x.n):
             return []
         cerca = sorted(y.alto for y in self.disco if y is not x and y.n == int(y.n) and abs(y.n - x.n) <= 8)
         normal = cerca[len(cerca) // 2] if len(cerca) >= 4 else None
@@ -722,17 +735,21 @@ def informe(cual=None):
                 print(f"   {x.n:g} [{serie.fuente(x.c)}] → {o[0]} {o[1]['n']:g} [{serie.fuente(o[1])}]:", *o[2:], flush=True)
 
 
-@functools.lru_cache(None)
-def conocidos(titulo):
-    return b.titulos_alternativos(titulo)[1]
+_conocidos = {}
+
+
+def conocidos(s):
+    if s["titulo"] not in _conocidos:
+        _conocidos[s["titulo"]] = b.titulos_de(s)
+    return _conocidos[s["titulo"]]
 
 
 def en_espana(s, fuentes, db):
     """Las fichas de esa serie que hay en las fuentes de España que aún no tiene: [(entrada, capítulos, coinciden, mirados)].
-    Se buscan por sus títulos (los que tiene en sus fuentes y los que le conoce AniList: en España suelen usar el inglés) y se
+    Se buscan por sus títulos (los que tiene en sus fuentes y los que le conocen los catálogos: en España suelen usar el inglés) y se
     comprueba con unos capítulos que sean la misma obra y numeren igual."""
     titulos = [s["titulo"], *(m["titulo"] for m in s["espana"] + s["latam"])]
-    otros = conocidos(s["titulo"])
+    otros = conocidos(s)
     if {b.normalizar(t) for t in otros} & {b.normalizar(t) for t in titulos}:        # si no, sería otra obra
         titulos = [s["titulo"], *otros[:2], *sorted(titulos, key=len, reverse=True), *otros[2:]]
     titulos = list({b.normalizar(t): t for t in reversed(titulos)}.values())[::-1]

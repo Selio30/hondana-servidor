@@ -1,6 +1,8 @@
-"""Pruebas de manga-add.py por dentro, sin red: qué capítulo se elige de cada número, cómo se reconoce una obra y qué se guarda."""
-import contextlib, importlib.util, io, json, os, shutil, tempfile, threading, time, types, unittest
+"""Pruebas de manga-add.py por dentro, sin red: qué capítulo se elige de cada número, de qué fuentes sale una obra y qué se guarda."""
+import contextlib, importlib.util, io, json, os, shutil, sys, tempfile, threading, time, types, unittest
 from unittest import mock
+
+from test_catalogo import Catalogos, ficha
 
 APP = os.path.dirname(os.path.realpath(__file__))
 
@@ -41,12 +43,19 @@ def cap(i, n, bajado=False, nombre=None, grupo=None):
 
 
 class Caso(unittest.TestCase):
-    def cambiar(self, **cosas):
-        """Cambia esas funciones de manga-add mientras dura la prueba."""
+    def cambiar(self, donde=None, **cosas):
+        """Cambia esas funciones de manga-add, o de otro módulo, mientras dura la prueba."""
         for nombre, valor in cosas.items():
-            p = mock.patch.object(b, nombre, valor)
+            p = mock.patch.object(donde or b, nombre, valor)
             p.start()
             self.addCleanup(p.stop)
+
+    def con_catalogos(self):
+        """Unos catálogos de mentira, a los que se les ponen obras."""
+        carpeta, hay = tempfile.TemporaryDirectory(), Catalogos()
+        self.addCleanup(carpeta.cleanup)
+        self.cambiar(b.cat, pedir=hay.pedir, CACHE=os.path.join(carpeta.name, "obras.json"))
+        return hay
 
     def callado(self, funcion, *args, **mas):
         """El resultado y lo que ha escrito."""
@@ -136,6 +145,59 @@ class Versiones(unittest.TestCase):
         self.assertEqual(set(), b.otras_versiones([partido, [cap(500 + n, n / 2) for n in range(2, 41)]]))
         solo_partes = [cap(n, n + .1) for n in range(1, 20)]
         self.assertEqual(set(), b.otras_versiones([solo_partes, *([cap(100 * k + n, n) for n in range(1, 20)] for k in (1, 2))]))
+
+
+OBRA = [1, 2, 3.1, 3.2, 4, 5, 6, 7, 7.5, 8, 9, 10, 10.5, 11, 12]        # los capítulos de una, con sus partes y sus extras
+
+
+def oficial(hasta=99):
+    """{número que le pone la fuente: capítulo de verdad} en una que numera como es debido."""
+    return {n: n for n in OBRA if n <= hasta}
+
+
+def de_corrido():
+    """Y en otra que cuenta como uno más cada parte y cada extra: llega al 15."""
+    return dict(enumerate(OBRA, 1))
+
+
+class NumeranDistinto(Caso):
+    """15 capítulos donde las demás van por el 12: o va por delante, o cuenta los extras. Lo dicen las páginas."""
+
+    def raras(self, *fuentes, fin=None, sin_leer=()):
+        """Las que no numeran como las demás. El nombre de cada capítulo dice cuál es de verdad; «?», que no se han podido ver sus páginas."""
+        self.leidos = set()
+
+        def leer(listas, segundos):
+            self.leidos |= {c["chapterNumber"] for l in listas for c in l}
+            return {c["id"] for l in listas for c in l if c["id"] // 100 not in sin_leer}
+        self.cambiar(leer_paginas=leer, mismo_capitulo=lambda c, d: None if "?" in c["name"] + d["name"] else c["name"] == d["name"])
+        return b.numeran_distinto([(i, [cap(i * 100 + k, n, nombre=str(cual)) for k, (n, cual) in enumerate(f.items())]) for i, f in enumerate(fuentes, 1)], fin)
+
+    def test_la_que_cuenta_los_extras_como_capitulos(self):
+        self.assertEqual({1}, self.raras(de_corrido(), oficial(), oficial()))
+        self.assertEqual({12, 11, 10, 6}, self.leidos, "con cuatro números basta")
+
+    def test_aunque_al_final_coincida_de_casualidad(self):
+        self.assertEqual({1}, self.raras(de_corrido() | {12: 12}, oficial(), oficial()))
+
+    def test_la_que_solo_va_por_delante(self):
+        self.assertEqual(set(), self.raras(oficial(), oficial(10), oficial(10)))
+        self.assertEqual(set(), self.raras(oficial() | {10: "otro"}, oficial(10), oficial(10)), "uno puede estar mal subido")
+
+    def test_el_final_en_otro_orden_solo_si_se_sabe_donde_acaba(self):
+        """Hay obras con dos desenlaces, y webs que los ponen al revés y partidos: la que acaba donde la obra es la que está bien."""
+        buena = {n: n for n in range(1, 13)}
+        reves = buena | {11: 12, 12: "11, primera parte", 13: "11, segunda parte"}
+        self.assertEqual({1, 2}, self.raras(reves, reves, buena, fin=12))
+        self.assertEqual(set(), self.raras(reves, reves, buena), "sin saberlo no está claro, y se quedan todas")
+
+    def test_sin_mayoria_no_se_quita_ninguna(self):
+        self.assertEqual(set(), self.raras(de_corrido(), oficial()))
+        self.assertEqual(set(), self.raras({1: 1}, {1: 1}))
+
+    def test_si_no_se_puede_saber_se_queda(self):
+        self.assertEqual(set(), self.raras(dict.fromkeys(de_corrido(), "?"), oficial(), oficial()))
+        self.assertEqual(set(), self.raras(de_corrido(), oficial(), oficial(), sin_leer=[1]), "no ha dado tiempo a leerla")
 
 
 class PrimerasPartes(unittest.TestCase):
@@ -261,6 +323,11 @@ class Busqueda(Caso):
     def test_mejor_mas_enteros_que_mas_sueltos(self):
         self.assertLess(b.cuantos([cap(i, i) for i in range(1, 30)]), b.cuantos([cap(i, i / 10) for i in range(10, 60)]))
 
+    def test_si_se_sabe_donde_acaba_los_que_pasan_no_cuentan(self):
+        justos, de_mas = [cap(i, i) for i in range(1, 13)], [cap(i, i) for i in range(1, 16)]
+        self.assertLess(b.cuantos(de_mas), b.cuantos(justos))
+        self.assertLess(b.cuantos(justos, fin=12), b.cuantos(de_mas, fin=12))
+
     def test_probar_una_descarga_tiene_un_limite(self):
         fin = threading.Event()
         self.addCleanup(fin.set)
@@ -293,61 +360,196 @@ class Busqueda(Caso):
 
 
 class Obra(Caso):
-    def obra(self, texto, *media):
-        m = b.obra_buscada(texto, [{"title": {"romaji": r, "english": e}, "synonyms": s, "popularity": p, "isAdult": a} for r, e, s, p, a in media])
-        return m and m["title"]["romaji"]
+    """Qué obra se busca y cuáles se enseñan para elegir."""
 
-    def test_la_conocida_y_no_la_primera(self):
-        self.assertEqual("Kimetsu no Yaiba", self.obra("demon slayer", ("Taima no Haha", None, ["Demon Slayer"], 900, True),
-                                                       ("Kimetsu no Yaiba", "Demon Slayer: Kimetsu no Yaiba", [], 300000, False)))
+    def test_la_lista_dice_cual_tienes(self):
+        hay = self.con_catalogos()
+        hay.media(74347, "One Punch-Man", "One-Punch Man", pop=177630, estado="RELEASING", año=2012)
+        hay.media(85364, "One Punch Man", pop=13639, estado="RELEASING", año=2009)
+        hay.media(2, "Kimetsu no Yaiba", "Demon Slayer: Kimetsu no Yaiba", "Guardianes de la noche", caps=207)
+        self.cambiar(bajar_portada_obra=lambda x: None, leer_estado=lambda: {"series": [
+            {"titulo": "One Punch-Man", "espana": [], "latam": []}, {"titulo": "Otra", "espana": [], "latam": [], "obra": {"id": "al2"}}]})
+        res, _ = self.callado(b.elegir_obra, "one punch man")
+        self.assertEqual([("al74347", "One Punch-Man"), ("al85364", "")], [(x["id"], x["tienes"]) for x in res], "se llaman igual: la tuya es la más conocida")
+        res, dicho = self.callado(b.elegir_obra, "guardianes de la noche")
+        self.assertEqual([("Kimetsu no Yaiba", "Guardianes de la noche", "Otra", 207, "Fulano")],
+                         [(x["titulo"], x["otro"], x["tienes"], x["capitulos"], x["autor"]) for x in res], "la tuya se llama de otra forma, pero se sabe cuál es")
+        self.assertIn("Kimetsu no Yaiba (Guardianes de la noche) · Manga de Fulano, 2016 · terminada, 207 capítulos · id al2 · 📚 ya la tienes («Otra»)", dicho)
 
-    def test_la_que_se_llama_igual_aunque_haya_otra_mas_conocida(self):
-        self.assertEqual("MONSTER", self.obra("Monster", ("Monster Musume", None, [], 160000, False), ("MONSTER", "Monster", [], 120000, False)))
+    def test_la_portada_solo_se_pide_a_los_catalogos(self):
+        pedidas = []
 
-    def test_ninguna(self):
-        self.assertIsNone(self.obra("algo que no existe", ("Berserk", None, [], 500000, False)))
+        def abrir(peticion, timeout):
+            pedidas.append(peticion.full_url)
+            return contextlib.closing(types.SimpleNamespace(headers={"Content-Type": "image/jpeg"}, read=lambda n: b"x" * 600, close=lambda: None))
+        with tempfile.TemporaryDirectory() as carpeta:
+            self.cambiar(PORTADAS=carpeta)
+            self.cambiar(b.urllib.request, urlopen=abrir)
+            for ident, imagen in (("al1", "https://s4.anilist.co/1.jpg"), ("mu2", "https://cdn.mangaupdates.com/2.jpg"), ("al3", "https://otra.example/3.jpg"),
+                                  ("al4", "http://s4.anilist.co/4.jpg"), ("al5", "")):
+                b.bajar_portada_obra(ficha(ident, "X", imagen=imagen))
+            b.bajar_portada_obra(ficha("al1", "X", imagen="https://s4.anilist.co/1.jpg"))
+            self.assertEqual(["al1", "mu2"], sorted(os.listdir(carpeta)))
+        self.assertEqual(2, len(pedidas), "la que ya está no se vuelve a bajar")
 
-    def test_mismo_titulo(self):
-        for x, y in (("one peace", "One Piece"), ("HUNTER×HUNTER", "Hunter x Hunter"), ("Sono Bisque Doll wa Koi wo Suru", "Sono Bisque Doll wa Koi o Suru"),
-                     ("chainsawman", "Chainsaw Man"), ("Haikyu!!", "Haikyuu!!"), ("El ataque de los titanes", "Ataque a los Titanes"), ("berzerk", "Berserk"),
-                     ("Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen", "Kaguya-sama wa Kokurasetai: Tensai-tachi no Ren'ai Zunousen"),
-                     ("hells paradise", "Hell’s Paradise")):
-            self.assertTrue(b.mismo_titulo(x, y), (x, y))
-        for x, y in (("la reencarnacion de un slime", "La Reencarnacion De Un Angel"), ("Tokyo Ghoul", "Tokyo Ghoul:re"), ("Saint Seiya", "Saint Seiya Ω"),
-                     ("One Punch Man", "One Punch-Man 2"), ("Dragon Ball", "Dragon Ball Super"), ("Kimetsu no Yaiba 1", "Kimetsu no Yaiba 2"),
-                     ("one peace", "One Pie"), ("monster", "Mon")):
-            self.assertFalse(b.mismo_titulo(x, y), (x, y))
+    def test_la_ficha_de_una_fuente_tiene_que_llamarse_como_la_obra(self):
+        """Lo que no está en los catálogos no puede acabar siendo la obra que más se le parece."""
+        hay = self.con_catalogos()
+        hay.media(1, "Shiokaze to Ryuu no Sumika", None, "El hogar de la brisa y el dragón")
+        hay.serie("la princesa y el dragón", 7, "Shiokaze to Ryuu no Sumika", "El hogar de la brisa y el dragón")
+        hay.mangaupdates[0][1]["hit_title"] = "El hogar de la brisa y el dragón"
+        quien = lambda *args, **mas: (b.identificar(*args, **mas) or {}).get("titulo")
+        self.assertEqual("Shiokaze to Ryuu no Sumika", quien("la princesa y el dragón"), "si lo ha escrito alguien, puede ser una errata")
+        self.assertIsNone(quien("La princesa y el dragón", exacto=True))
+        self.assertEqual("Shiokaze to Ryuu no Sumika", quien("El hogar de la brisa y el dragón", exacto=True))
 
-    def test_una_errata_que_solo_conoce_mangaupdates(self):
-        def post(url, datos, timeout=15):
-            if "mangaupdates" in url:
-                return {"results": [{"hit_title": "Berserk dj - Cruel", "record": {"title": "Berserk dj - Cruel", "type": "Doujinshi"}},
-                                    {"hit_title": "Berserk", "record": {"title": "Berserk", "type": "Manga"}}]}
-            hay = [] if datos["variables"]["s"] == "berzerk" else [{"title": {"romaji": "Berserk", "english": "Berserk"},
-                                                                    "synonyms": ["Berserk: The Prototype"], "popularity": 9, "isAdult": False}]
-            return {"data": {"Page": {"media": hay}}}
-        self.cambiar(_post_json=post)
-        buscar, conocidos = b.titulos_alternativos("berzerk")
-        self.assertEqual(["Berserk"], buscar)
-        self.assertIn("Berserk", conocidos)
+    def test_que_titulos_son_de_una_obra(self):
+        frieren = ficha("al1", "Sousou no Frieren", "Frieren: Más allá del final del viaje", ingles="Frieren: Beyond Journey's End")
+        for t in ("Sousou no Frieren", "Frieren", "frieren: beyond journeys end", "Frieren: Más allá del fin del viaje", "Sousou no Frieren (Español)", "[ES] Frieren",
+                  "Sousou no Frieren Manga"):
+            self.assertTrue(b.se_llama(t, frieren), t)
+        for t in ("Frieren y compañía", "Sousou no Frieren 2", "Más allá del final", "(Manga)", ""):
+            self.assertFalse(b.se_llama(t, frieren), t)
 
-    def alternativos(self, texto, romaji, ingles, *sinonimos):
-        media = [{"title": {"romaji": romaji, "english": ingles}, "synonyms": list(sinonimos), "popularity": 9, "isAdult": False}]
-        self.cambiar(_post_json=lambda *a, **k: {"data": {"Page": {"media": media}}})
-        return b.titulos_alternativos(texto)
+    def test_los_titulos_de_una_serie_de_la_biblioteca(self):
+        hay = self.con_catalogos()
+        hay.media(1, "Saigo no Toudai", "The Last Lighthouse", "El último faro")
+        serie = {"titulo": "Mi faro", "espana": [], "latam": []}
+        self.assertEqual(["Saigo no Toudai", "The Last Lighthouse", "El último faro"], b.titulos_de(serie | {"obra": {"id": "al1"}}))
+        self.assertEqual(["Saigo no Toudai", "The Last Lighthouse", "El último faro"], b.titulos_de(serie | {"titulo": "El último faro"}))
+        self.assertEqual([], b.titulos_de(serie))
+        self.cambiar(b.cat, pedir=mock.Mock(side_effect=OSError("sin red")), VIGENCIA=-1)
+        self.assertEqual([], self.callado(b.titulos_de, serie | {"obra": {"id": "al1"}})[0], "si no responden, se busca por los que tiene")
 
-    def test_se_reconoce_con_cualquiera_de_sus_titulos(self):
-        self.assertEqual((["Kimetsu no Yaiba"], ["Kimetsu no Yaiba", "Demon Slayer: Kimetsu no Yaiba", "Guardianes de la Noche"]),
-                         self.alternativos("demon slayer", "Kimetsu no Yaiba", "Demon Slayer: Kimetsu no Yaiba", "KnY", "Клинок, рассекающий демонов",
-                                           "Guardianes de la Noche"))
+    def test_en_el_terminal_se_elige_una_obra_o_una_ficha(self):
+        for orden, elegida in (("--preguntar", {"obra": "al2", "elegido": None}), ("--candidatos --preguntar", {"obra": None, "elegido": 72})):
+            pedido = mock.Mock()
+            self.cambiar(elegir_obra=lambda t, como_json: [{"id": "al1"}, {"id": "al2"}], candidatos=lambda t, como_json: [{"id": 71}, {"id": 72}], anadir=pedido)
+            self.cambiar(b.fcntl, flock=lambda candado, _: self.addCleanup(candado.close))
+            with mock.patch.object(sys, "argv", ["manga-add", *orden.split(), "faro"]), mock.patch("builtins.input", return_value="2"):
+                self.callado(b.main)
+            self.assertEqual(elegida, {k: pedido.call_args.kwargs[k] for k in elegida}, orden)
 
-    def test_a_medias_no_hace_falta_otra_busqueda_pero_se_reconoce(self):
-        self.assertEqual(([], ["Sousou no Frieren", "Frieren: Beyond Journey’s End"]),
-                         self.alternativos("frieren", "Sousou no Frieren", "Frieren: Beyond Journey’s End"))
+
+class PorObra(Caso):
+    """Se dice la obra y el programa escoge las fuentes, de principio a fin. Cada fuente es {nombre: (título de su ficha, {número que le pone:
+    capítulo de verdad})}; las que acaban en «_ES» son de España."""
+
+    FARO = ficha("al1", "Saigo no Toudai", "The Last Lighthouse", "El último faro", capitulos=12)
+
+    def setUp(self):
+        self.est, self.obras, self.apuntadas = {"series": []}, {"al1": self.FARO}, []
+        self.cambiar(b.cat, obra=lambda i: self.obras[i], la_obra=lambda t: None, completa=lambda x: x)
+        self.cambiar(en_pie=lambda fs: fs, anotar_caidas=lambda fs: None, descargable=lambda caps, limite=45: True, que_es=lambda caps: "", cola=lambda: [],
+                     mismo_capitulo=lambda c, d: c["name"] == d["name"], leer_paginas=lambda listas, segundos: {c["id"] for l in listas for c in l},
+                     ordenar_biblioteca=lambda series: None, arrancar_descargas=lambda: True, guardar_estado=lambda est: None, sin_revisar=lambda ids=None: [],
+                     gql=lambda *a, **k: None, apuntar_aviso=lambda serie, n: self.apuntadas.append((serie["titulo"], n)), AVISOS=[])
+
+    def con(self, **fuentes):
+        self.fichas, self.caps = [], {}
+        for i, (nombre, (titulo, numeros)) in enumerate(fuentes.items(), 1):
+            f = {"id": "111" if nombre.endswith("_ES") else f"9{i}", "name": nombre.removesuffix("_ES"), "lang": "es"}
+            self.fichas.append((f, {"id": i, "title": titulo, "thumbnailUrl": None}))
+            self.caps[i] = [cap(i * 1000 + k, n, nombre=str(cual)) for k, (n, cual) in enumerate(numeros.items())]
+        self.cambiar(fuentes=lambda: [f for f, _ in self.fichas], buscar_en=lambda f, *titulos: [(f, m, 1.0) for g, m in self.fichas if g is f],
+                     capitulos=lambda i, refrescar=True, timeout=120: [dict(c) for c in self.caps[i]],
+                     info_manga=lambda i: next(m | {"source": f} for f, m in self.fichas if m["id"] == i))
+
+    def con_faro(self):
+        self.con(Uno_ES=("The Last Lighthouse", {1: 1, 2: 2}), Corrida=("Saigo no Toudai", de_corrido()), Corta=("Saigo no Toudai", oficial(11)),
+                 Entera=("El último faro", oficial()), Cocina=("Saigo no Toudai Shokudou", {n: f"cocina {n}" for n in range(1, 20)}))
+
+    def anade(self, obra="al1", **mas):
+        """(las de España, las demás) de la serie, después de añadirla."""
+        _, self.dicho = self.callado(b.anadir, "", self.est, obra=obra, **mas)
+        s = self.est["series"][-1]
+        return [m["fuente"] for m in s["espana"]], [m["fuente"] for m in s["latam"]]
+
+    def falla(self, obra):
+        with self.assertRaises(b.Fallo) as e:
+            self.callado(b.anadir, "", self.est, obra=obra)
+        return e.exception.motivo
+
+    def test_espana_primero_y_fuera_la_que_cuenta_los_extras(self):
+        self.con_faro()
+        self.assertEqual((["Uno ES"], ["Entera", "Corta"]), self.anade())
+        self.assertIn("Corrida: sus números no son los de las demás", self.dicho)
+        self.assertEqual(("Saigo no Toudai", {"id": "al1", "estado": "en curso", "capitulos": None}), (self.est["series"][0]["titulo"], self.est["series"][0]["obra"]))
+        self.assertEqual([("Saigo no Toudai", len(OBRA))], self.apuntadas)
+
+    def test_la_ficha_que_se_elige_dice_la_obra_y_no_como_se_numera(self):
+        self.con_faro()
+        self.cambiar(b.cat, la_obra=lambda t: self.FARO)
+        self.assertEqual((["Uno ES"], ["Entera", "Corta"]), self.anade(None, elegido=2))
+        self.assertIn("La ficha elegida (Corrida) no sirve", self.dicho)
+        self.est["series"].clear()
+        self.assertEqual((["Uno ES"], ["Corta", "Entera"]), self.anade(None, elegido=3), "si numera como las demás, va la primera de las suyas")
+
+    def test_la_ficha_que_solo_se_parece_a_una_obra_no_es_esa_obra(self):
+        self.con(Dos=("La princesa y el faro", {n: f"princesa {n}" for n in range(1, 6)}), Tres=("El último faro", oficial()))
+        self.cambiar(b.cat, la_obra=lambda t: self.FARO)
+        self.assertEqual(([], ["Dos"]), self.anade(None, elegido=1))
+        self.assertEqual(("La princesa y el faro", None), (self.est["series"][0]["titulo"], self.est["series"][0].get("obra")))
+
+    def test_si_se_sabe_donde_acaba_mandan_las_que_acaban_ahi(self):
+        buena = {n: n for n in range(1, 13)}
+        reves = buena | {11: 12, 12: "11, primera parte", 13: "11, segunda parte"}
+        self.con(A=("Saigo no Toudai", reves), B=("Saigo no Toudai", reves), C=("Saigo no Toudai", reves), X=("Saigo no Toudai", buena), Y=("Saigo no Toudai", buena))
+        self.obras["al1"] = self.FARO | {"estado": "terminada", "finales": [12, 12, 9]}
+        self.assertEqual(([], ["X", "Y"]), self.anade())
+        self.assertEqual(12, self.est["series"][0]["obra"]["capitulos"])
+        self.assertIn("La obra acaba en el capítulo 12.", self.dicho)
+
+    def test_otro_escaneo_que_tiene_muchos_mas_se_queda_el_ultimo(self):
+        diez = {n: n for n in range(1, 11)}
+        self.con(Color=("Saigo no Toudai", {n: f"en color {n}" for n in range(1, 31)}), Una=("Saigo no Toudai", diez), Otra=("Saigo no Toudai", diez))
+        self.obras["al1"] = self.FARO | {"capitulos": 30}
+        self.assertEqual(([], ["Una", "Otra", "Color"]), self.anade())
+        self.est["series"].clear()
+        self.obras["al1"] = self.FARO | {"capitulos": 10}                       # la obra va por el 10: lo demás no puede ser verdad
+        self.assertEqual(([], ["Una", "Otra"]), self.anade())
+
+    def test_una_que_ya_esta_se_completa_sin_perder_lo_suyo(self):
+        self.con_faro()
+        self.est["series"] = [{"titulo": "Mi faro", "espana": [], "fallidos": {}, "descartar": [7.5],
+                               "latam": [{"id": i, "titulo": "Saigo no Toudai", "fuente": f} for i, f in ((3, "Corta"), (2, "Corrida"))]}]
+        self.assertEqual((["Uno ES"], ["Corta", "Entera"]), self.anade(), "la que ya tenía no pierde el sitio, y la que cuenta los extras se va")
+        self.assertEqual([("Mi faro", [7.5], "al1")], [(s["titulo"], s["descartar"], s["obra"]["id"]) for s in self.est["series"]])
+        for caps in self.caps.values():
+            for c in caps:
+                c["isDownloaded"] = True
+        self.anade()
+        self.assertEqual("✅ «Mi faro»: se le han buscado más fuentes, y no había ningún capítulo nuevo que bajar", b.AVISOS[-1])
+
+    def test_la_que_cuenta_los_extras_se_queda_si_ya_se_ha_bajado_de_ella(self):
+        self.con_faro()
+        self.est["series"] = [{"titulo": "Mi faro", "espana": [], "latam": [{"id": 2, "titulo": "Saigo no Toudai", "fuente": "Corrida"}], "fallidos": {}}]
+        self.caps[2][0]["isDownloaded"] = True
+        self.assertEqual((["Uno ES"], ["Corrida", "Entera", "Corta"]), self.anade(), "ni pierde el sitio: habría que bajarlo todo otra vez")
+
+    def test_sin_descargar_se_dice(self):
+        self.con_faro()
+        self.anade(descargar=False)
+        self.assertEqual((["✅ «Saigo no Toudai»: añadida, sin descargar nada"], []), (b.AVISOS, self.apuntadas))
+
+    def test_lo_que_no_se_puede_anadir_se_explica(self):
+        self.con_faro()
+        self.obras |= {"al2": ficha("al2", "Otra cosa"), "al3": self.FARO | {"id": "al3", "estado": "terminada", "finales": [1]}, "al4": self.FARO | {"id": "al4"}}
+        self.assertEqual("ninguna fuente en español la tiene", self.falla("al2"))
+        self.fichas.pop(0)
+        self.assertEqual("en español solo está otra obra más larga que se llama igual", self.falla("al3"))
+        self.anade()
+        self.assertEqual("las fuentes en español no la distinguen de «Saigo no Toudai», que ya tienes", self.falla("al4"))
+        self.est["series"][0]["fija"] = True
+        self.assertIn("con sus fuentes elegidas a mano", self.falla("al1"))
+        self.cambiar(b.cat, obra=mock.Mock(side_effect=OSError("sin red")))
+        self.assertEqual("no responde el catálogo de obras; prueba dentro de un rato", self.falla("al1"))
+        self.assertEqual(1, len(self.est["series"]))
 
 
 class Anadir(Caso):
-    """Al añadir «El último faro»: cada fuente es {nombre: (título de su ficha, capítulos, formato)}; las que acaban en « ES» son de España."""
+    """Al añadir «El último faro», que no está en los catálogos: cada fuente es {nombre: (título de su ficha, capítulos, formato)}; las que
+    acaban en « ES» son de España. No se pueden comparar sus páginas."""
 
     def anadir(self, est, titulo="El último faro", conocidos=(), **fuentes):
         res, caps, formato = [], {}, {}
@@ -355,7 +557,8 @@ class Anadir(Caso):
             f = {"id": "111" if nombre.endswith("_ES") else f"9{i}", "name": nombre.removesuffix("_ES"), "lang": "es"}
             caps[i], formato[i] = [cap(i * 100 + n, n) for n in range(1, cuantos + 1)], que
             res.append((f, {"id": i, "title": suyo}, max(b.parecido(t, suyo) for t in (titulo, *conocidos))))
-        self.cambiar(buscar_todo=lambda t: (res, [t], [t, *conocidos]), capitulos=lambda i, *a, **k: [dict(c) for c in caps.get(i, [])], cola=lambda: [],
+        self.cambiar(identificar=lambda *a, **k: None, buscar_todo=lambda t, obra: (res, [t], [t, *conocidos]), leer_paginas=lambda listas, segundos: set(),
+                     capitulos=lambda i, *a, **k: [dict(c) for c in caps.get(i, [])], cola=lambda: [],
                      descargable=lambda c, limite=45: True, que_es=lambda c: formato[c[0]["id"] // 100], ordenar_biblioteca=lambda series: None,
                      gql=lambda *a, **k: None, guardar_estado=lambda est: None, arrancar_descargas=lambda: True, apuntar_aviso=lambda *a: None, AVISOS=[])
         serie, salida = self.callado(b.anadir, titulo, est)
@@ -381,7 +584,7 @@ class Anadir(Caso):
         self.assertEqual(["Tres"], latam)
 
     def test_al_volver_a_anadirla_no_se_pierden_sus_ajustes(self):
-        ajustes = {"fija": True, "numeracion": {"desfases": {"2": [{"desde": 5, "suma": 1}]}}, "descartar": [4.5], "aceptados": [203],
+        ajustes = {"numeracion": {"desfases": {"2": [{"desde": 5, "suma": 1}]}}, "descartar": [4.5], "aceptados": [203],
                    "descartados": {"207": {"motivo": "idioma", "desde": 1, "veces": 2}}, "fallidos": {"208": {"desde": 1, "veces": 3}}}
         antes = {"titulo": "Mi faro", "espana": [{"id": 1, "titulo": "El último faro", "fuente": "Uno ES"}],
                  "latam": [{"id": 77, "titulo": "El Ultimo Faro", "fuente": "Vieja"}, {"id": 2, "titulo": "El Ultimo Faro", "fuente": "Dos"}]}

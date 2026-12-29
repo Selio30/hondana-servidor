@@ -1,12 +1,13 @@
 """Pruebas de revisar-capitulos.py, sin red: cada comprobación, la numeración entre fuentes con capítulos inventados y los programas de
 verdad con archivos en el disco."""
-import contextlib, functools, io, json, os, re, shutil, tempfile, unittest, zipfile
+import contextlib, functools, io, json, os, re, shutil, tempfile, types, unittest, zipfile
 from multiprocessing.pool import ThreadPool
 from unittest import mock
 
 import numpy as np
 import test_buscador
 from PIL import Image
+from test_catalogo import Catalogos
 from test_manga_add import cargar, escrita
 
 azar = np.random.default_rng(7)
@@ -205,6 +206,28 @@ class Idioma(Caso):
                      "the lighthouse and now we have to go back from the island before they get out with all that was in the house")
         self.assertEqual("es", r.idioma(12, lambda i: es)[0])
         self.assertEqual("en", r.idioma(12, lambda i: en)[0])
+
+
+class Incompleto(Caso):
+    def mira(self, n, paginas, *otras, **serie):
+        """Qué se dice de un capítulo de [paginas] páginas, en una serie de 20 por capítulo, si en las demás fuentes tiene [otras]."""
+        suyo = types.SimpleNamespace(n=n, alto=paginas, paginas=paginas, ilegibles=0, tira=False, c={"id": 0, "n": n, "manga": 1})
+        falsa = types.SimpleNamespace(s=serie, disco=[types.SimpleNamespace(n=k, alto=20) for k in range(195, 206)] + [suyo], fuente=lambda o: "Otra",
+                                      otros=lambda c: [{"id": i} for i in range(len(otras))], es_espana=lambda c: False)
+        self.cambiar(r, paginas_web=lambda o: ["p"] * otras[o["id"]])
+        return [o[2] for o in r.Serie.incompleto(falsa, suyo)]
+
+    def test_uno_corto_se_compara_con_las_demas(self):
+        self.assertEqual(["incompleto"], self.mira(200, 9, 20, 21))
+        self.assertEqual([], self.mira(200, 9, 9, 10))
+
+    def test_los_especiales_del_final_no_son_el_mismo_en_todas(self):
+        """Pasado el final de la obra, cada fuente numera los suyos a su manera."""
+        acaba = lambda n: {"obra": {"id": "al1", "estado": "terminada", "capitulos": n}}
+        self.assertEqual(["incompleto"], self.mira(206, 13, 22, 23))
+        self.assertEqual([], self.mira(206, 13, 22, 23, **acaba(205)))
+        self.assertEqual(["incompleto"], self.mira(200, 9, 20, 21, **acaba(205)))
+        self.assertEqual(["incompleto"], self.mira(206, 13, 22, 23, **acaba(None)), "si no se sabe dónde acaba, se comparan")
 
 
 class Tramos(unittest.TestCase):
@@ -441,6 +464,15 @@ class Programas(ConArchivos):
         self.assertIn("4 Dos | otra obra | no es de esta serie", self.revisar())
         self.assertEqual({"Dos": [1, 2, 3, 5, 6, 7, 8], "Cuatro": [4]}, self.s.en_disco())
 
+    def test_la_que_cuenta_los_extras_como_capitulos_no_entra(self):
+        """Lo dicen las páginas: el 3 de la 444 es un extra, y de ahí en adelante va uno por delante. Parecía la más completa."""
+        self.s.ficha(7, "444", "El último faro", {n: capitulo({1: 1, 2: 2, 3: 70}.get(n, n - 1), ancho=360) for n in range(1, 10)})
+        self.s.ficha(8, "222", "El último faro", {n: capitulo(n) for n in range(1, 9)})
+        self.s.ficha(9, "555", "El último faro", {n: capitulo(n, ancho=400) for n in range(1, 8)})
+        self.assertIn("Cuatro: sus números no son los de las demás", self.hacer("manga-add.py", "El último faro"))
+        self.assertEqual(["Dos", "Cinco"], [m["fuente"] for m in self.serie()["latam"]])
+        self.assertEqual({"Dos": [1, 2, 3, 4, 5, 6, 7, 8]}, self.s.en_disco())
+
     def test_paginas_pegadas_en_tiras(self):
         self.s.ficha(8, "222", "El último faro", {n: capitulo(n) for n in range(1, 9)} | {n: capitulo(n, paginas=3, proporcion=7.1) for n in (4, 5)})
         self.s.ficha(9, "444", "El último faro", {n: capitulo(n, ancho=400) for n in range(1, 7)})
@@ -510,8 +542,35 @@ class Programas(ConArchivos):
         self.assertIn("2 Cuatro | incompleto | tiene páginas que no se abren", self.revisar(FUENTES_CON_SOBRAS="444"))
 
 
-class SinTraducir(ConArchivos):
-    """En el mismo proceso, para poner lo que «lee» Tesseract en cada página."""
+class EnElMismoProceso(ConArchivos):
+    def revisora(self, **cosas):
+        """revisar-capitulos.py con los archivos de la prueba, y con esas cosas cambiadas."""
+        self.enterContext(mock.patch.dict(os.environ, self.env))
+        m = cargar("revisar-capitulos.py", self.datos, BIBLIOTECA=self.biblioteca, SUWAYOMI_URL=self.env["SUWAYOMI_URL"])
+        for modulo, cambios in ((m.h, {"BD": os.path.join(self.datos, "revision.db"), "BIBLIO": m.BIBLIO, "Pool": ThreadPool}), (m, cosas)):
+            for nombre, valor in cambios.items():
+                self.enterContext(mock.patch.object(modulo, nombre, valor))
+        return m
+
+
+class EnEspana(EnElMismoProceso):
+    def test_se_busca_por_los_titulos_que_le_conocen_los_catalogos(self):
+        self.s.ficha(8, "222", "El último faro", {n: capitulo(n) for n in range(1, 7)})
+        self.hacer("manga-add.py", "El último faro")
+        self.revisar()
+        self.s.ficha(7, "111", "The Last Lighthouse", {n: capitulo(n, ancho=400) for n in range(1, 5)})
+        self.assertNotIn("España", self.revisar("--espana"), "sin los catálogos no se sabe que es la misma")
+
+        m, hay = self.revisora(), Catalogos()
+        hay.media(1, "Saigo no Toudai", "The Last Lighthouse", "El último faro")
+        self.enterContext(mock.patch.multiple(m.b.cat, pedir=hay.pedir, CACHE=os.path.join(self.datos, "obras.json")))
+        with contextlib.closing(m.h.abrir()) as db:
+            hallado = m.en_espana(self.serie(), [{"id": "111", "name": "Uno"}], db)
+        self.assertEqual([({"id": 7, "titulo": "The Last Lighthouse", "fuente": "Uno ES"}, 4, 4, 4)], hallado, "sus cuatro capítulos son los mismos")
+
+
+class SinTraducir(EnElMismoProceso):
+    """Con lo que «lee» Tesseract en cada página ya puesto."""
 
     def test_se_pide_a_otra_fuente_y_el_malo_se_borra(self):
         lengua = {}
@@ -523,13 +582,8 @@ class SinTraducir(ConArchivos):
         self.s.ficha(7, "111", "El último faro", {n: escrito(n, {2: "ja", 3: "en"}.get(n, "es")) for n in range(1, 6)})
         self.s.ficha(8, "222", "El último faro", {n: escrito(n, "ja" if n == 2 else "es", ancho=400) for n in range(1, 6)})
         self.hacer("manga-add.py", "El último faro")
-        self.enterContext(mock.patch.dict(os.environ, self.env))
-        m = cargar("revisar-capitulos.py", self.datos, BIBLIOTECA=self.biblioteca, SUWAYOMI_URL=self.env["SUWAYOMI_URL"])
         palabras = {"es": ["cuando", "nadie", "nosotros", "siempre"], "en": ["when", "they", "would", "never", "them"], "ja": []}
-        for modulo, cosas in ((m.h, {"BD": os.path.join(self.datos, "revision.db"), "BIBLIO": m.BIBLIO, "Pool": ThreadPool}),
-                              (m, {"leer": lambda datos: palabras[lengua[datos]], "oriental": lambda datos: sum(lengua[d] == "ja" for d in datos) >= 2})):
-            for nombre, valor in cosas.items():
-                self.enterContext(mock.patch.object(modulo, nombre, valor))
+        m = self.revisora(leer=lambda datos: palabras[lengua[datos]], oriental=lambda datos: sum(lengua[d] == "ja" for d in datos) >= 2)
         with contextlib.redirect_stdout(io.StringIO()) as salida:
             m.nuevos()
             self.assertEqual({"Uno": [1, 4, 5], "Dos": [2, 3]}, self.s.en_disco(), salida.getvalue())
