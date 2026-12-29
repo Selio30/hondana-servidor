@@ -218,6 +218,30 @@ class Tramos(unittest.TestCase):
         self.assertEqual([{"desde": 50, "hasta": 59.999, "suma": 1}, {"desde": 60, "suma": 2}], s["numeracion"]["desfases"]["1"])
 
 
+class Dobles(Caso):
+    def quedan(self, paginas):
+        """Las páginas que deja en un capítulo que trae estas, y cuántas dice su ficha que tiene."""
+        with tempfile.TemporaryDirectory() as carpeta:
+            self.cambiar(r, BIBLIO=carpeta)
+            ruta = os.path.join(carpeta, "c.cbz")
+            with zipfile.ZipFile(ruta, "w") as z:
+                for i, p in enumerate(paginas, 1):
+                    z.writestr(f"{i:03}.jpg", p * 50)
+                z.writestr("ComicInfo.xml", f"<PageCount>{len(paginas)}</PageCount>")
+            with contextlib.redirect_stdout(io.StringIO()):
+                r.quitar_doble("c.cbz")
+            with zipfile.ZipFile(ruta) as z:
+                return "".join(z.read(n).decode()[0] for n in h.paginas(z)), int(re.search(r"\d+", z.read("ComicInfo.xml").decode())[0])
+
+    def test_el_capitulo_que_viene_dos_veces_se_queda_en_una(self):
+        self.assertEqual(("abcde", 5), self.quedan("abcdeabcde"))
+        self.assertEqual(("abc", 3), self.quedan("abcabcabc"))
+
+    def test_lo_que_solo_se_parece_no_se_toca(self):
+        for paginas in ("abcdeabcdf", "abcdeabcd", "xabcdxabcde", "aaaaaaaa", "abab"):
+            self.assertEqual((paginas, len(paginas)), self.quedan(paginas))
+
+
 # ---------------------------------------------------------------- con archivos
 
 @functools.lru_cache(None)
@@ -469,6 +493,21 @@ class Programas(ConArchivos):
         self.s.bajar(9010)
         self.assertIn("quitadas 3 imágenes que no son del cómic", self.revisar(FUENTES_CON_SOBRAS="444"))
         self.assertEqual(5, self.s.paginas(9010))
+
+    def test_el_que_viene_dos_veces_en_el_mismo_archivo(self):
+        self.s.ficha(8, "222", "El último faro", {n: capitulo(n) for n in range(1, 7)} | {4: capitulo(4) * 2})
+        self.hacer("manga-add.py", "El último faro")
+        salida = self.revisar()
+        self.assertIn("estaba 2 veces seguidas: quitadas 12 páginas", salida)
+        self.assertIn("revisados 6, con problemas 0", salida)
+        self.assertEqual((12, [1, 2, 3, 4, 5, 6]), (self.s.paginas(8040), self.s.en_disco()["Dos"]))
+
+    def test_un_archivo_roto_no_para_la_revision(self):
+        self.s.ficha(9, "444", "El último faro", {n: capitulo(n, paginas=5, proporcion=4) for n in (1, 3, 4)} | {2: [b"nada"] * 6})
+        self.hacer("manga-add.py", "El último faro")
+        with open(self.s.ruta(9030), "wb") as f:
+            f.write(b"esto no es un CBZ")
+        self.assertIn("2 Cuatro | incompleto | tiene páginas que no se abren", self.revisar(FUENTES_CON_SOBRAS="444"))
 
 
 class SinTraducir(ConArchivos):

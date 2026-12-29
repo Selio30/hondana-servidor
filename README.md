@@ -113,7 +113,7 @@ Las fuentes publican a veces el original sin traducir, repiten capítulos, los d
 | **Si las páginas van sueltas**: hay fuentes que las pegan en tiras larguísimas | Se cambia por el de una fuente que las tenga sueltas. Los webcómics se quedan como están |
 | **La numeración**, al pasar de una fuente a otra | Se compara el dibujo, votan todas las fuentes y se corrige el número de la que se equivoca |
 
-De la misma forma, cuando un capítulo sale en una fuente de España, el que tenías no se borra hasta que el nuevo está revisado.
+Si un archivo trae el capítulo entero dos veces seguidas, se queda una. Y cuando un capítulo sale en una fuente de España, el que tenías no se borra hasta que el nuevo está revisado.
 
 - **Lo que se cambia** se avisa por Telegram, si lo has configurado, y se ve siempre con `docker compose logs tareas`.
 - **Si no estás de acuerdo** con un descarte, recupéralo con `revisar-capitulos --aceptar` y el número que sale entre corchetes en el aviso.

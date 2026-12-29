@@ -9,6 +9,7 @@ las demás. De cada capítulo nuevo se mira:
   numeración   al pasar de una fuente a otra se comprueba que el mismo número es el mismo capítulo en las dos
   incompleto   páginas que no se abren, o muchas menos que en otra fuente; o muchas más, porque es de otra obra
   tiras        páginas de manga pegadas en imágenes larguísimas, si otra fuente las tiene sueltas
+Y se le quita lo que sobra: el capítulo que viene dos veces en el mismo archivo y las imágenes que no son del cómic.
 Lo que decide queda en series.json («descartados» y «numeracion», ver manga-add.py), se avisa por Telegram si está
 configurado y siempre se ve con «docker compose logs tareas».
 
@@ -590,14 +591,17 @@ def quitar_sobras(ruta):
     """Hay fuentes de webcómics que meten en cada capítulo todas las imágenes de su web: detrás de las tiras van las portadas de
     otros cómics y las fotos de perfil de quienes comentan. Se queda lo que hay hasta la última de las tiras seguidas."""
     ruta = os.path.join(BIBLIO, ruta)
-    with zipfile.ZipFile(ruta) as z:
-        nombres, fin = h.paginas(z), 0
-        for i, n in enumerate(nombres):
-            ancho, alto = Image.open(io.BytesIO(z.read(n))).size
-            if alto > 2.2 * ancho:
-                fin = i + 1
-            elif i:
-                break
+    try:
+        with zipfile.ZipFile(ruta) as z:
+            nombres, fin = h.paginas(z), 0
+            for i, n in enumerate(nombres):
+                ancho, alto = Image.open(io.BytesIO(z.read(n))).size
+                if alto > 2.2 * ancho:
+                    fin = i + 1
+                elif i:
+                    break
+    except (OSError, zipfile.BadZipFile):                                # está roto: ya lo dirá la revisión
+        return 0
     if 3 <= fin < len(nombres):                                          # con menos, no es un cómic en tiras
         b.reescribir_cbz(ruta, quitar=set(nombres[fin:]))
         print(time.strftime("%F %T"), ruta[len(BIBLIO) + 1:], f"quitadas {len(nombres) - fin} imágenes que no son del cómic", sep=" | ", flush=True)
@@ -605,6 +609,21 @@ def quitar_sobras(ruta):
     return 0
 
 
+def quitar_doble(ruta):
+    """Hay fuentes que meten el capítulo entero dos veces seguidas en el mismo archivo. Se queda la primera."""
+    ruta = os.path.join(BIBLIO, ruta)
+    try:
+        with zipfile.ZipFile(ruta) as z:
+            nombres = h.paginas(z)
+            firma = [(z.getinfo(n).CRC, z.getinfo(n).file_size) for n in nombres]
+    except (OSError, zipfile.BadZipFile):
+        return 0
+    una = next((p for p in range(3, len(firma) // 2 + 1) if len(firma) % p == 0 and firma == firma[:p] * (len(firma) // p)), 0)
+    if len(set(firma[:una])) <= una // 2:                               # la misma imagen una y otra vez no es un capítulo doble
+        return 0
+    b.reescribir_cbz(ruta, quitar=set(nombres[una:]))
+    print(time.strftime("%F %T"), ruta[len(BIBLIO) + 1:], f"estaba {len(firma) // una} veces seguidas: quitadas {len(firma) - una} páginas", sep=" | ", flush=True)
+    return len(firma) - una
 # ---------------------------------------------------------------- órdenes
 
 def nuevos(limite=240):
@@ -622,7 +641,7 @@ def nuevos(limite=240):
             db.close()
             return
         con_sobras = tuple(b.carpeta_de(f) + os.sep for f in b.fuentes() if f["id"] in CON_SOBRAS) if CON_SOBRAS else ()
-        if sum(quitar_sobras(r) for r in faltan if r.startswith(con_sobras)):
+        if sum(quitar_doble(r) for r in faltan) + sum(quitar_sobras(r) for r in faltan if r.startswith(con_sobras)):
             h.actualizar(procesos=2)
         cambios, vistos, series, de_series = [], [], set(), set()
         for s in b.leer_estado()["series"]:
