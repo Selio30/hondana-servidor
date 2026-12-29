@@ -2,8 +2,9 @@
 
 La de «ContratoConHondana» lee las páginas igual que la app (FinderPages, en MangaFinder.kt). Si falla, la app tampoco las entendería.
 """
-import http.client, importlib.util, json, os, re, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
+import contextlib, http.client, importlib.util, io, json, os, re, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 APP = os.path.dirname(os.path.realpath(__file__))
 
@@ -13,9 +14,9 @@ def capitulos(manga, numeros):
 
 
 class Suwayomi(BaseHTTPRequestHandler):
-    """Tres fuentes: una de España con dos capítulos, otra latinoamericana con cuatro y otra en inglés, que no cuenta."""
+    """Tres fuentes: una de España con dos capítulos, otra latinoamericana con cuatro y un extra, y otra en inglés, que no cuenta."""
     MANGAS = {"111": {"id": 7, "title": "El último faro", "thumbnailUrl": "/portada"}, "222": {"id": 8, "title": "El Ultimo Faro", "thumbnailUrl": None}}
-    CAPS = {7: capitulos(7, [1, 2]), 8: capitulos(8, [1, 2, 3, 4])}
+    CAPS = {7: capitulos(7, [1, 2]), 8: capitulos(8, [1, 2, 3, 4, 4.5])}
     encolados, entradas = [], []
 
     def log_message(self, *a):
@@ -81,9 +82,17 @@ class Kavita(BaseHTTPRequestHandler):
         self.wfile.write(datos)
 
 
+def modulo(archivo):
+    os.environ.setdefault("BUSCADOR_DATOS", tempfile.gettempdir())
+    spec = importlib.util.spec_from_file_location(archivo.removesuffix(".py").replace("-", "_"), os.path.join(APP, archivo))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
 def servir(manejador):
     s = ThreadingHTTPServer(("127.0.0.1", 0), manejador)
-    threading.Thread(target=s.serve_forever, daemon=True).start()
+    threading.Thread(target=s.serve_forever, args=(0.05,), daemon=True).start()
     return s
 
 
@@ -94,21 +103,24 @@ def puerto_libre():
 
 
 class ConServicios(unittest.TestCase):
+    SUWAYOMI = Suwayomi
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.datos, self.biblioteca = (os.path.join(self.tmp.name, x) for x in ("datos", "biblioteca"))
         for x in (self.datos, os.path.join(self.biblioteca, "mangas"), os.path.join(self.biblioteca, "novelas")):
             os.makedirs(x)
-        self.suwayomi, self.kavita = servir(Suwayomi), servir(Kavita)
-        self.addCleanup(self.suwayomi.server_close)
-        self.addCleanup(self.kavita.server_close)
+        self.suwayomi, self.kavita = servir(self.SUWAYOMI), servir(Kavita)
+        for s in (self.suwayomi, self.kavita):
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)          # antes de cerrar: si no, su hilo sigue dando vueltas
         Suwayomi.encolados.clear(), Suwayomi.entradas.clear(), Kavita.pedidos.clear()
         self.puerto = puerto_libre()
         self.env = {**os.environ, "BUSCADOR_DATOS": self.datos, "BIBLIOTECA": self.biblioteca, "BUSCADOR_PUERTO": str(self.puerto),
                     "BUSCADOR_USUARIO": "lector", "BUSCADOR_CLAVE": "una-clave-larga", "SUWAYOMI_USUARIO": "suwa", "SUWAYOMI_CLAVE": "yomi",
                     "SUWAYOMI_URL": f"http://127.0.0.1:{self.suwayomi.server_port}", "KAVITA_URL": f"http://127.0.0.1:{self.kavita.server_port}",
-                    "KAVITA_API_KEY": "clave-kavita", "FUENTES_ESPANA": "111", "PYTHONIOENCODING": "utf-8",
+                    "KAVITA_API_KEY": "clave-kavita", "FUENTES_ESPANA": "111", "FUENTES_CON_SOBRAS": "", "PYTHONIOENCODING": "utf-8",
                     "https_proxy": "http://127.0.0.1:9", "TELEGRAM_TOKEN": "", "TELEGRAM_CHAT": "", "NOVELAS_FUENTES": ""}
 
     def orden(self, *args, **env):
@@ -166,7 +178,10 @@ class ContratoConHondana(ConServicios):
         self.assertEqual("El último faro", re.search(r"<h1>.*?«(.*?)»", t)[1])
         fichas = re.findall(r'<div class="cand[ "].*?</form>', t, re.S)
         self.assertEqual(2, len(fichas), t[-1500:])
-        espana = next(f for f in fichas if 'class="chip es"' in f)
+        espana, latina = fichas
+        self.assertIn('class="chip es"', espana, "la de España va delante, aunque tenga menos capítulos")
+        self.assertEqual(1, t.count('<div class="obra">'), "es la misma obra, aunque cada fuente la escriba a su manera")
+        self.assertEqual("4", re.search(r'class="chip">(\d+) cap', latina)[1], "los extras van aparte: «4 cap. + 1 extra»")
         self.assertEqual("7", re.search(r'name="id" value="(\d+)"', espana)[1])
         self.assertEqual("El último faro", re.search(r'name="nombre" value="(.*?)"', espana)[1])
         self.assertEqual("Uno", re.search(r'class="fuente">(.*?)<', espana)[1])
@@ -183,7 +198,7 @@ class ContratoConHondana(ConServicios):
         with open(os.path.join(self.datos, "series.json"), encoding="utf-8") as f:
             serie = json.load(f)["series"][0]
         self.assertEqual((["Uno ES"], ["Dos"]), ([m["fuente"] for m in serie["espana"]], [m["fuente"] for m in serie["latam"]]))
-        self.assertEqual({700, 701, 802, 803}, set(Suwayomi.encolados), "el 1 y el 2 de España, y el 3 y el 4 de relleno")
+        self.assertEqual({700, 701, 802, 803, 804}, set(Suwayomi.encolados), "el 1 y el 2 de España, y lo demás de relleno")
         self.assertEqual((["suwa"], ["yomi"]), (Suwayomi.entradas[0]["user"], Suwayomi.entradas[0]["pass"]))
 
         self.assertEqual(303, self.pedir("POST", "/novela_anadir", titulo="Una novela")[0].status)
@@ -239,6 +254,15 @@ class EscaneoDeKavita(ConServicios):
         self.assertEqual(["/api/Library/scan?libraryId=1&force=true"], self.escanear()[1])
         self.assertEqual(2, len(self.escanear("--forzar")[1]))
 
+    def test_los_mangas_esperan_a_la_revision_y_las_novelas_no(self):
+        carpeta = os.path.join(self.biblioteca, "mangas", "Uno (ES)", "El último faro")
+        os.makedirs(carpeta)
+        with open(os.path.join(carpeta, "Capítulo 1.cbz"), "w"):
+            pass
+        with contextlib.closing(sqlite3.connect(os.path.join(self.datos, "revision.db"))) as db:
+            db.execute("CREATE TABLE capitulo(ruta TEXT, revisado REAL)")
+        self.assertEqual(["/api/Library/scan?libraryId=2&force=false"], self.escanear()[1])
+        self.assertEqual(2, len(self.escanear("--forzar")[1]))
     def test_sin_clave_no_hace_nada_y_nunca_la_escribe(self):
         self.assertEqual([], self.escanear(KAVITA_API_KEY="")[1])
         r, _ = self.escanear(KAVITA_URL="http://127.0.0.1:9")
@@ -246,13 +270,40 @@ class EscaneoDeKavita(ConServicios):
         self.assertNotIn("clave-kavita", r.stdout + r.stderr)
 
 
+class Tareas(ConServicios):
+    def setUp(self):
+        super().setUp()
+        self.m = modulo("tareas.py")
+
+    def test_todas_terminan_bien_aunque_no_haya_nada(self):
+        for nombre, orden, *_ in self.m.TAREAS:
+            r = self.orden(*orden)
+            self.assertEqual((0, ""), (r.returncode, r.stderr), (nombre, r.stdout))
+
+    def test_cada_cuanto_o_a_una_hora(self):
+        def a_las(*hora):
+            return mock.patch.object(self.m.time, "localtime", lambda: time.struct_time((2026, 1, 2, *hora, 4, 2, 0)))
+        self.assertEqual((200, 15), (self.m.hasta(300, 100), self.m.hasta(300, 9000)))
+        with a_las(4, 39, 30):
+            self.assertEqual(30, self.m.hasta("04:40"))
+        with a_las(4, 40, 0):
+            self.assertEqual(24 * 3600, self.m.hasta("04:40"))
+        with a_las(23, 0, 0):
+            self.assertEqual(5 * 3600 + 40 * 60, self.m.hasta("04:40"))
+
+    def test_una_lenta_no_hace_esperar_a_las_demas(self):
+        fin, rapida = threading.Event(), threading.Event()
+        self.addCleanup(fin.set)
+        with mock.patch.multiple(self.m, TAREAS=[("lenta", [], 0, 300), ("rápida", [], 0.1, 300)], hacer=lambda n, _: fin.wait(20) if n == "lenta" else rapida.set()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            threading.Thread(target=self.m.main, daemon=True).start()
+            self.assertTrue(rapida.wait(5))
+
+
 class Capitulos(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.environ.setdefault("BUSCADOR_DATOS", tempfile.gettempdir())
-        spec = importlib.util.spec_from_file_location("manga_add", os.path.join(APP, "manga-add.py"))
-        cls.m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.m)
+        cls.m = modulo("manga-add.py")
 
     def test_numeros_absurdos(self):
         buenos, malos = capitulos(1, [1, 2, 3]), capitulos(2, [1, 2, 100001])

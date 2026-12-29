@@ -17,9 +17,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Buscador
-        working-directory: buscador
-        run: python3 -m unittest
       - name: Registro
         working-directory: registro
         run: python3 -m unittest
@@ -29,3 +26,5 @@ jobs:
           docker compose --profile fichas config -q
           docker compose -f docker-compose.yml -f docker-compose.warp.yml config -q
           docker compose build
+      - name: Buscador, dentro de su imagen
+        run: docker run --rm -v "$PWD/buscador:/pruebas:ro" -w /pruebas hondana-buscador python3 -m unittest

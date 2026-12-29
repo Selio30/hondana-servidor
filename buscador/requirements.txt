@@ -1,0 +1,4 @@
+# Para revisar los capítulos. numpy 2.4 y posteriores piden un procesador x86-64-v2, que no tienen los servidores antiguos ni
+# las máquinas virtuales de tipo kvm64
+numpy>=2.2,<2.4
+pillow>=11.1,<14

@@ -21,6 +21,7 @@ x-buscador: &buscador
     KAVITA_BIBLIOTECA_MANGA: ${KAVITA_BIBLIOTECA_MANGA:-1}
     KAVITA_BIBLIOTECA_NOVELAS: ${KAVITA_BIBLIOTECA_NOVELAS:-2}
     FUENTES_ESPANA: ${FUENTES_ESPANA:-}
+    FUENTES_CON_SOBRAS: ${FUENTES_CON_SOBRAS:-}
     NOVELAS_FUENTES: ${NOVELAS_FUENTES:-}
     TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
     TELEGRAM_CHAT: ${TELEGRAM_CHAT:-}
@@ -78,10 +79,11 @@ services:
     ports:
       - "8091:8091"
 
-  # Lo que se hace solo: capítulos nuevos, escaneo de Kavita y avisos
+  # Lo que se hace solo: capítulos nuevos, su revisión, ediciones de España, escaneo de Kavita y avisos
   tareas:
     <<: *buscador
     command: ["python3", "tareas.py"]
+    cpu_shares: 256   # revisar capítulos gasta bastante procesador: si hace falta, primero los demás
 
   # Historial de todo lo que lees en la app
   registro:
