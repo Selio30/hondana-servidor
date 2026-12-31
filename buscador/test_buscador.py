@@ -4,6 +4,7 @@ Las de «ContratoPorObra» y «ContratoConHondana» leen las páginas igual que 
 las entendería.
 """
 import contextlib, html, http.client, importlib.util, io, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -414,6 +415,23 @@ class Quitar(ConWeb):
         self.quitar("El faro")
         self.assertIn("título exacto", self.quitar("El faro"))
         self.assertEqual(["El faro: Antes de la luz"], [t for t, *_ in self.series()])
+
+
+class PeticionesRaras(ConWeb):
+    def test_varias_entradas_a_la_vez_valen_todas(self):
+        with ThreadPoolExecutor(8) as ex:
+            self.assertEqual({303}, {r.status for r in ex.map(lambda _: self.entrar(), range(80))})
+
+    def test_un_tamano_que_no_vale_se_rechaza_sin_quedarse_esperando(self):
+        for largo in ("abc", "-1"):
+            with socket.create_connection(("127.0.0.1", self.puerto), 5) as s:
+                s.sendall(f"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: {largo}\r\n\r\n".encode())
+                self.assertIn(b" 400 ", s.recv(100), largo)
+
+    def test_lo_que_no_es_texto_no_rompe_nada(self):
+        with socket.create_connection(("127.0.0.1", self.puerto), 5) as s:
+            s.sendall(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n\xff\xfe\xfd\xfc")
+            self.assertIn(b" 401 ", s.recv(100))
 
 
 class Arranque(ConServicios):

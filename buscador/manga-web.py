@@ -33,13 +33,15 @@ def cargar_sesiones():
 
 
 sesiones = cargar_sesiones()
+cerrojo_sesiones = threading.Lock()
 
 
 def guardar_sesiones():
     tmp = SESIONES_F + ".tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump(sesiones, f)
-    os.replace(tmp, SESIONES_F)
+    with cerrojo_sesiones:              # la app entra a veces dos veces a la vez, y las dos escribirían en el mismo archivo
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(dict(sesiones), f)
+        os.replace(tmp, SESIONES_F)
 
 def _vacio():
     return {"proc": None, "titulo": "", "salida": "", "inicio": 0, "hecho": True, "tipo": "", "extra": {}, "codigo": None}
@@ -268,7 +270,7 @@ def chips_fuentes(texto):
 
 
 class Manejador(BaseHTTPRequestHandler):
-    server_version = "manga-web"
+    server_version, timeout = "manga-web", 30       # segundos sin recibir nada hasta cortar
 
     def log_message(self, fmt, *args):
         pass
@@ -412,8 +414,10 @@ Desaparecerá de Kavita y se perderá el progreso de lectura. No se puede deshac
         origen = self.headers.get("Origin") or self.headers.get("Referer") or ""
         if origen and urllib.parse.urlparse(origen).netloc != self.headers.get("Host", ""):
             return self.responder(pagina("<p>Origen no permitido.</p>"), 403)
-        largo = min(int(self.headers.get("Content-Length", 0) or 0), 4096)
-        datos = urllib.parse.parse_qs(self.rfile.read(largo).decode())
+        largo = self.headers.get("Content-Length") or "0"
+        if not largo.isdigit():
+            return self.responder(pagina("<p>Petición no válida.</p>"), 400)
+        datos = urllib.parse.parse_qs(self.rfile.read(min(int(largo), 4096)).decode(errors="replace"))
         if urllib.parse.urlparse(self.path).path == "/login":
             return self.login(datos)
         if not self.autorizado():
