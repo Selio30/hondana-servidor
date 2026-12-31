@@ -177,6 +177,19 @@ class Servicio(Base):
         self.r.recibir([serie([tomo(1.0, "../registro")], T0 + DIA, key="kavita/1/6")])
         self.assertEqual(sale("kavita/1/6"), "series6.webp")
 
+    def test_con_un_kavita_recien_instalado_sale_la_del_capitulo(self):
+        """Guarda las portadas en PNG, y la de la serie solo existe si se le ha puesto una propia."""
+        def imagen(nombre):
+            with open(os.path.join(self.carpeta.name, nombre), "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + nombre.encode())
+        imagen("v1_c2.png")
+        self.r.recibir([serie([cap(1, clave="1/1"), cap(2, clave="1/2", leido=False, pagina=5)])])
+        g = self.galleta()
+        codigo, texto, cab = self.pide("GET", "/portada?c=kavita%2F1%2F5", Cookie=g)
+        self.assertEqual((codigo, texto[-9:], cab["Content-Type"]), (200, "v1_c2.png", "image/png"))
+        imagen("series5.png")
+        self.assertEqual(self.pide("GET", "/portada?c=kavita%2F1%2F5", Cookie=g)[1][-11:], "series5.png", "la propia de la serie va antes")
+
     def test_lo_leido_de_una_sentada_va_junto(self):
         self.r.recibir([serie([cap(1)])])
         self.r.recibir([serie([cap(n) for n in (1, 2, 3, 4)], T0 + 5)])

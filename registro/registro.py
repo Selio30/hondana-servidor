@@ -254,10 +254,16 @@ class Portadas:
         n = resto.rsplit("/", 1)[-1]
         if not (fuente.isascii() and fuente.isalpha() and n.isascii() and n.isdigit()):
             return None
-        return (actual and self.del_tomo(fuente, n, actual)) or self.archivo(f"series{n}.webp" if fuente == "kavita" else fuente + n)
+        if ruta := (actual and self.del_tomo(fuente, n, actual)) or self.archivo(f"series{n}.webp" if fuente == "kavita" else fuente + n):
+            return ruta
+        # Kavita solo guarda la de la serie si se le ha puesto una propia (lo hace Komf): si no, la del capítulo por el que se va.
+        m = fuente == "kavita" and actual and re.fullmatch(r"([0-9]+)/([0-9]+)", actual["clave"])
+        return self.archivo(f"v{m[1]}_c{m[2]}.webp") if m else None
 
     def archivo(self, nombre):
-        return next((p for c in self.carpetas if os.path.isfile(p := os.path.join(c, nombre))), None)
+        # Kavita las guarda en PNG si no se cambia en sus ajustes.
+        nombres = [nombre] + [nombre.removesuffix(".webp") + x for x in (".png", ".avif") if nombre.endswith(".webp")]
+        return next((p for n in nombres for c in self.carpetas if os.path.isfile(p := os.path.join(c, n))), None)
 
     def del_tomo(self, fuente, n, actual):
         if actual["numero"] < 0 or actual["tomo"] and not actual["numero"]:
@@ -273,7 +279,7 @@ class Portadas:
 
     @staticmethod
     def tipo(datos):
-        for tipo, si in (("image/webp", datos[:4] == b"RIFF" and datos[8:12] == b"WEBP"), ("image/jpeg", datos[:3] == b"\xff\xd8\xff"), ("image/png", datos[:8] == b"\x89PNG\r\n\x1a\n")):
+        for tipo, si in (("image/webp", datos[:4] == b"RIFF" and datos[8:12] == b"WEBP"), ("image/jpeg", datos[:3] == b"\xff\xd8\xff"), ("image/png", datos[:8] == b"\x89PNG\r\n\x1a\n"), ("image/avif", datos[4:12] == b"ftypavif")):
             if si:
                 return tipo
         return None
