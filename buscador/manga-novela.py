@@ -145,11 +145,26 @@ def variante(caps):
     return "?", es, la
 
 
-def numero(cap):
-    m = re.search(r"(?:cap[ií]tulo|cap\.?|chapter|ch\.?)\s*(\d+(?:[.,]\d+)?)", cap.get("title", ""), re.I)
-    if m:
-        return float(m.group(1).replace(",", "."))
-    return float(cap["serial"])
+def numeros(caps):
+    """({posición en la web: número}, las que no tienen uno propio) de los capítulos de una fuente. Si cada tomo vuelve a empezar por el
+    1, se sigue contando: tras el 12 del primero, el 1 del segundo es el 13. Los que no llevan número, como un prólogo, o repiten el
+    de antes, como la segunda parte de un capítulo, van justo detrás del anterior."""
+    dice = {k: re.search(r"(?:cap[ií]tulo|cap\.?|chapter|ch\.?)\s*(\d+(?:[.,]\d+)?)", c.get("title", ""), re.I) for k, c in caps.items()}
+    if 2 * sum(m is not None for m in dice.values()) < len(caps):       # casi ninguno lo dice: vale el orden de la web
+        return {k: float(c["serial"]) for k, c in caps.items()}, set()
+    res, sueltos, base, ultimo, antes = {}, set(), 0, 0, None
+    for k, m in sorted(dice.items()):
+        n = float(m[1].replace(",", ".")) if m else None
+        if m and n <= 2 and n != antes and base + n <= ultimo:
+            base = int(ultimo)                                          # empieza otro tomo
+        antes = n if m else antes
+        if m and base + n not in res.values():
+            res[k] = base + n
+        else:
+            res[k] = round(ultimo + .01, 2)
+            sueltos.add(k)
+        ultimo = max(ultimo, res[k])
+    return res, sueltos
 
 
 # ---------------------------------------------------------------- EPUB
@@ -165,10 +180,11 @@ def escribir_epub(ruta, titulo, autor, sinopsis, portada, indice, capitulos, des
         z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
         z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
-        items, spine, nav = [], [], []
+        items, spine, nav, tapa = [], [], [], ""
         if portada and os.path.exists(portada):
             z.write(portada, "OEBPS/cover.jpg")
             items.append('<item id="cover" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>')
+            tapa = '<meta name="cover" content="cover"/>\n'
         for i, (num, cap, fuente) in enumerate(capitulos, 1):
             cuerpo = "".join(f"<p>{html.escape(p)}</p>" for p in parrafos(cap["content"]))
             tit = html.escape(cap.get("title") or f"Capítulo {num:g}")
@@ -196,8 +212,7 @@ def escribir_epub(ruta, titulo, autor, sinopsis, portada, indice, capitulos, des
 <meta property="belongs-to-collection" id="serie">{t}</meta>
 <meta refines="#serie" property="collection-type">series</meta>
 <meta refines="#serie" property="group-position">{indice}</meta>
-<meta name="cover" content="cover"/>
-</metadata>
+{tapa}</metadata>
 <manifest>{"".join(items)}</manifest>
 <spine>{"".join(spine)}</spine>
 </package>''')
@@ -236,9 +251,11 @@ def construir(novela, avisos=False):
         return 0
     elegido = {}            # número -> (capítulo, fuente)
     for f, meta, caps in datos:
-        for c in caps.values():
-            n = numero(c)
-            if n not in elegido:
+        suyos, sueltos = numeros(caps)
+        for k, c in sorted(caps.items()):
+            n = suyos[k]
+            # De las demás fuentes, lo que no lleva número solo vale junto a un capítulo suyo: si no, sería un trozo de otro que ya está
+            if n not in elegido and (f is datos[0][0] or k not in sueltos or int(n) in elegido and elegido[int(n)][1] is f):
                 elegido[n] = (c, f)
     nums = sorted(elegido)
     meta0 = datos[0][1]
@@ -250,15 +267,15 @@ def construir(novela, avisos=False):
     validos = set()
     for i in range(0, len(nums), POR_EPUB):
         bloque = nums[i:i + POR_EPUB]
-        indice = i // POR_EPUB + 1
-        nombre = f"{nombre_seguro(novela['titulo'])} - Capítulos {int(bloque[0]):04d}-{int(bloque[-1]):04d}.epub"
+        indice, desde = i // POR_EPUB + 1, float(int(bloque[0]) or 1)      # el prólogo no lleva número
+        nombre = f"{nombre_seguro(novela['titulo'])} - Capítulos {int(desde):04d}-{int(bloque[-1]):04d}.epub"
         ruta = os.path.join(carpeta, nombre)
         validos.add(ruta)
         huella = hashlib.sha1(json.dumps([(n, elegido[n][0]["id"]) for n in bloque]).encode()).hexdigest()
         if huellas.get(nombre) == huella and os.path.exists(ruta):
             continue
         escribir_epub(ruta, novela["titulo"], meta0.get("authors"), meta0.get("synopsis", ""), portada, indice,
-                      [(n, elegido[n][0], elegido[n][1]) for n in bloque], bloque[0], bloque[-1])
+                      [(n, elegido[n][0], elegido[n][1]) for n in bloque], desde, bloque[-1])
         huellas[nombre] = huella
         cambiados += 1
     for viejo in glob.glob(os.path.join(carpeta, "*.epub")):
