@@ -1,5 +1,5 @@
 """Pruebas de manga-add.py por dentro, sin red: qué capítulo se elige de cada número, de qué fuentes sale una obra y qué se guarda."""
-import contextlib, importlib.util, io, json, os, shutil, sys, tempfile, threading, time, types, unittest
+import contextlib, importlib.util, io, json, os, shutil, sys, tempfile, threading, time, types, unittest, zipfile
 from unittest import mock
 
 from test_catalogo import Catalogos, ficha
@@ -622,6 +622,39 @@ class LasQueTerminan(Caso):
                      ordenar_biblioteca=nada, unificar_series=nada, guardar_estado=lambda est: guardado.append(json.dumps(est)))
         self.callado(b.sincronizar, {"series": [self.serie("Acaba", "al2")]})
         self.assertEqual({"id": "al2", "estado": "terminada", "capitulos": 12}, json.loads(guardado[-1])["series"][0]["obra"])
+
+
+class EnElDisco(Caso):
+    """Lo que se cambia en los capítulos ya bajados."""
+
+    def cbz(self, titulo):
+        carpeta = os.path.join(b.BIBLIO, "Dos (ES-419)", b.nombre_valido(titulo))
+        os.makedirs(carpeta)
+        self.addCleanup(shutil.rmtree, carpeta)
+        ruta = os.path.join(carpeta, "Capítulo 1.cbz")
+        with zipfile.ZipFile(ruta, "w") as z:
+            z.writestr("ComicInfo.xml", f"<ComicInfo><Title>Capítulo 1</Title><Series>{b.escapar(titulo)}</Series><Number>1</Number></ComicInfo>")
+            z.writestr("001.jpg", b"A" * 500)
+        return ruta
+
+    def unificar(self, titulo):
+        self.callado(b.unificar_series, {"series": [{"titulo": "Ookami", "espana": [], "latam": [{"id": 2, "titulo": titulo, "fuente": "Dos"}]}]})
+
+    def test_un_titulo_con_signos_tambien_se_unifica(self):
+        ruta = self.cbz("Spice & Wolf <3")
+        with open(b.CACHE_CI, "w", encoding="utf-8") as f:              # ya lo había mirado una versión que no lo reconocía
+            json.dump({ruta: os.path.getmtime(ruta), "numeracion": "[]"}, f)
+        self.unificar("Spice & Wolf <3")
+        with zipfile.ZipFile(ruta) as z:
+            self.assertIn(b"<Series>Ookami</Series>", z.read("ComicInfo.xml"))
+
+    def test_un_archivo_danado_no_deja_restos(self):
+        ruta = self.cbz("Otro título")
+        with open(ruta, "r+b") as f:
+            f.seek(f.read().index(b"A" * 100) + 50)
+            f.write(b"B")
+        self.unificar("Otro título")
+        self.assertEqual(["Capítulo 1.cbz"], os.listdir(os.path.dirname(ruta)))
 
 
 class Anadir(Caso):

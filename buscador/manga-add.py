@@ -33,7 +33,7 @@ Las fuentes no siempre numeran igual ni publican siempre traducido, así que una
   "fallidos"     los que no se pudieron descargar; se vuelven a intentar pasados unos días
   "obra"         cuál es en los catálogos y, si ha terminado y se sabe, en qué capítulo acaba (se pone al día al sincronizar)
 """
-import argparse, base64, fcntl, functools, glob, importlib.util, io, json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.parse, urllib.request, zipfile
+import argparse, base64, fcntl, functools, glob, html, importlib.util, io, json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.parse, urllib.request, zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -710,17 +710,21 @@ def reescribir_cbz(ruta, xml=None, quitar=()):
     st = os.stat(ruta)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(ruta), suffix=".tmp")
     os.close(fd)
-    with zipfile.ZipFile(ruta) as zin, zipfile.ZipFile(tmp, "w") as zout:
-        for it in zin.infolist():
-            if it.filename in quitar:
-                continue
-            datos = zin.read(it.filename)
-            if it.filename == "ComicInfo.xml":
-                datos = xml.encode("utf-8") if xml else re.sub(rb"<PageCount>(\d+)</PageCount>", lambda m: b"<PageCount>%d</PageCount>" % (int(m[1]) - len(quitar)), datos)
-            zout.writestr(it, datos)
-    os.chown(tmp, st.st_uid, st.st_gid)
-    os.chmod(tmp, st.st_mode)
-    os.replace(tmp, ruta)
+    try:
+        with zipfile.ZipFile(ruta) as zin, zipfile.ZipFile(tmp, "w") as zout:
+            for it in zin.infolist():
+                if it.filename in quitar:
+                    continue
+                datos = zin.read(it.filename)
+                if it.filename == "ComicInfo.xml":
+                    datos = xml.encode("utf-8") if xml else re.sub(rb"<PageCount>(\d+)</PageCount>", lambda m: b"<PageCount>%d</PageCount>" % (int(m[1]) - len(quitar)), datos)
+                zout.writestr(it, datos)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.chmod(tmp, st.st_mode)
+        os.replace(tmp, ruta)
+    except BaseException:           # una página dañada, el disco lleno…: que no se quede a medias en la biblioteca
+        os.unlink(tmp)
+        raise
 
 
 def nombre_valido(t):
@@ -772,6 +776,8 @@ def unificar_series(est):
     if os.path.exists(CACHE_CI):
         with open(CACHE_CI) as f:
             cache = json.load(f)
+    if cache.get("version") != 2:       # antes no se reconocían los títulos con «&»: se repasa todo una vez
+        cache = {}
     releer = con_numeros if cache.get("numeracion") != firma else set()
     cambiados = 0
     for ruta in glob.glob(os.path.join(BIBLIO, "*", "*", "*.cbz")):
@@ -784,7 +790,7 @@ def unificar_series(est):
             nuevo = xml
             m = re.search(r"<Series>(.*?)</Series>", nuevo, re.S)
             if m:
-                bueno = mapa.get(normalizar(m.group(1)))
+                bueno = mapa.get(normalizar(html.unescape(m.group(1))))
                 if bueno and escapar(bueno) != m.group(1):
                     nuevo = nuevo.replace(m.group(0), f"<Series>{escapar(bueno)}</Series>")
             t, num = re.search(r"<Title>(.*?)</Title>", nuevo, re.S), re.search(r"<Number>(.*?)</Number>", nuevo, re.S)
@@ -805,7 +811,7 @@ def unificar_series(est):
         except Exception:
             pass
         cache[ruta] = mt
-    cache = {k: v for k, v in cache.items() if os.path.exists(k)} | {"numeracion": firma}
+    cache = {k: v for k, v in cache.items() if os.path.exists(k)} | {"numeracion": firma, "version": 2}
     with open(CACHE_CI, "w") as f:
         json.dump(cache, f)
     if cambiados:
