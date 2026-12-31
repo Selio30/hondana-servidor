@@ -390,6 +390,32 @@ class FichasPorPartes(ConWeb):
         self.assertEqual([("Uno", "2 cap."), ("Dos", "4 cap. + 1 extra")], fichas, "la app lee el número que va delante de «cap»")
 
 
+class Quitar(ConWeb):
+    """Dos series, y una se llama como empieza la otra."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.datos, "series.json"), "w", encoding="utf-8") as f:
+            json.dump({"series": [{"titulo": t, "espana": [], "latam": [{"id": i, "titulo": t, "fuente": "Dos"}]} for t, i in (("El faro", 7), ("El faro: Antes de la luz", 8))]}, f)
+        self.con_sesion()
+
+    def quitar(self, titulo):
+        self.pedir("POST", "/quitar", titulo=titulo)
+        return self.esperar("/trabajo")
+
+    def test_cada_papelera_borra_la_suya(self):
+        papeleras = re.findall(r'href="(/quitar[^"]+)"', self.pedir("GET", "/")[1])
+        preguntas = [html.unescape(re.search(r'name="titulo" value="([^"]+)"', self.pedir("GET", p)[1])[1]) for p in papeleras]
+        self.assertEqual(["El faro", "El faro: Antes de la luz"], preguntas)
+        self.quitar(preguntas[1])
+        self.assertEqual(["El faro"], [t for t, *_ in self.series()])
+
+    def test_confirmar_dos_veces_no_borra_la_que_se_le_parece(self):
+        self.quitar("El faro")
+        self.assertIn("título exacto", self.quitar("El faro"))
+        self.assertEqual(["El faro: Antes de la luz"], [t for t, *_ in self.series()])
+
+
 class Arranque(ConServicios):
     def test_sin_clave_no_arranca(self):
         for clave in ("", "corta"):

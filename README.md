@@ -160,7 +160,7 @@ docker compose exec buscador manga-add --lista                       # tus serie
 docker compose exec buscador manga-add --obras "título"              # qué obras se llaman así, con su ID
 docker compose exec buscador manga-add --obra ID --simular           # de qué fuentes saldría; sin --simular, la añade
 docker compose exec buscador manga-add --sincronizar                 # buscar capítulos nuevos ahora
-docker compose exec buscador manga-add --quitar "título"             # qué se borraría; con --confirmar, lo borra
+docker compose exec buscador manga-add --quitar "título"             # qué se borraría; con el título exacto y --confirmar, lo borra
 docker compose exec buscador revisar-capitulos --informe "título"    # qué se cambiaría en una serie (menos el idioma), sin tocar nada
 docker compose exec buscador revisar-capitulos --aceptar ID          # dar por bueno un capítulo descartado
 docker compose exec buscador revisar-capitulos --espana "título"     # buscarla ahora en tus fuentes de España

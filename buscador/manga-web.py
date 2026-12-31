@@ -114,9 +114,9 @@ def en_marcha():
 
 
 def lista_series(prog=MANGA_ADD):
+    """[(título, fuentes)]. En JSON: hay títulos con dos puntos, y con medio título se borraría otra serie."""
     try:
-        r = subprocess.run([sys.executable, prog, "--lista"], capture_output=True, text=True, timeout=60)
-        return [l.split(": ", 1) for l in r.stdout.splitlines() if ": " in l]
+        return json.loads(subprocess.run([sys.executable, prog, "--lista", "--json"], capture_output=True, text=True, timeout=60).stdout)
     except Exception:
         return []
 

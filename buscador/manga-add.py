@@ -1612,6 +1612,9 @@ def quitar(est, texto, confirmar=False):
             print("  ", s["titulo"])
         sys.exit(1)
     serie = cand[0]
+    if confirmar and normalizar(serie["titulo"]) != normalizar(texto):      # si ya se ha quitado, la que más se le parece es otra
+        print(f"Para borrarla hay que escribir su título exacto: «{serie['titulo']}».")
+        sys.exit(1)
     caps = {m["id"]: capitulos(m["id"], refrescar=False) for m in serie["espana"] + serie["latam"]}
     bajados = [c["id"] for cs in caps.values() for c in cs if c["isDownloaded"]]
     en_cola = [x["chapter"]["id"] for x in cola() if x["chapter"]["mangaId"] in caps]
@@ -1619,7 +1622,7 @@ def quitar(est, texto, confirmar=False):
     print(f"Fuentes: " + " → ".join(m["fuente"] for m in serie["espana"] + serie["latam"]))
     print(f"Capítulos descargados que se borrarán: {len(bajados)} · en cola que se cancelarán: {len(en_cola)}")
     if not confirmar:
-        print("\n(No se ha borrado nada. Para borrarla de verdad añade --confirmar)")
+        print(f"\n(No se ha borrado nada. Para borrarla de verdad: manga-add --quitar \"{serie['titulo']}\" --confirmar)")
         return
     if en_cola:
         gql("mutation($ids:[Int!]!){dequeueChapterDownloads(input:{ids:$ids}){clientMutationId}}", {"ids": en_cola})
@@ -1698,8 +1701,8 @@ def main():
     if a.lista:
         # Solo lectura: no espera al candado (guardar_estado es atómico), así la web no se cuelga
         # mientras otra operación de manga-add está en marcha.
-        for s in leer_estado()["series"]:
-            print(f"{s['titulo']}: " + " → ".join(m["fuente"] for m in s["espana"] + s["latam"]))
+        lista = [(s["titulo"], " → ".join(m["fuente"] for m in s["espana"] + s["latam"])) for s in leer_estado()["series"]]
+        print(json.dumps(lista, ensure_ascii=False) if a.json else "\n".join(f"{t}: {f}" for t, f in lista))
         return
     lock = open(os.path.join(BASE, ".manga.lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX)

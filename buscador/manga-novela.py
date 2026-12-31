@@ -341,10 +341,13 @@ def quitar(est, texto, confirmar):
             print("  ", x["titulo"])
         sys.exit(1)
     nov = cand[0]
+    if confirmar and b.normalizar(nov["titulo"]) != n:                  # si ya se ha quitado, la que lo contiene es otra
+        print(f"Para borrarla hay que escribir su título exacto: «{nov['titulo']}».")
+        sys.exit(1)
     carpeta = os.path.join(SALIDA, nombre_seguro(nov["titulo"]))
     print(f"Novela: {nov['titulo']} · {nov.get('capitulos', 0)} capítulos · {len(glob.glob(carpeta + '/*.epub'))} EPUB")
     if not confirmar:
-        print("\n(No se ha borrado nada. Para borrarla de verdad añade --confirmar)")
+        print(f"\n(No se ha borrado nada. Para borrarla de verdad: manga-novela --quitar \"{nov['titulo']}\" --confirmar)")
         return
     shutil.rmtree(carpeta, ignore_errors=True)
     est["novelas"] = [x for x in est["novelas"] if x is not nov]
@@ -360,11 +363,12 @@ def main():
     ap.add_argument("--lista", action="store_true")
     ap.add_argument("--quitar", metavar="TÍTULO")
     ap.add_argument("--confirmar", action="store_true")
+    ap.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.lista:                      # solo lectura: no espera al candado
-        for x in leer_estado()["novelas"]:
-            print(f"{x['titulo']}: " + " → ".join(f"{f['dominio']} ({f['variante']})" for f in x["fuentes"])
-                  + f" · {x.get('capitulos', 0)} capítulos")
+        lista = [(x["titulo"], " → ".join(f"{f['dominio']} ({f['variante']})" for f in x["fuentes"]) + f" · {x.get('capitulos', 0)} capítulos")
+                 for x in leer_estado()["novelas"]]
+        print(json.dumps(lista, ensure_ascii=False) if a.json else "\n".join(f"{t}: {f}" for t, f in lista))
         return
     lock = open(os.path.join(BASE, ".novelas.lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
