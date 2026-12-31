@@ -54,10 +54,25 @@ def listos(forzar):
         return forzar
 
 
-def pedir(ruta, token=None):
+def pedir(ruta, token=None, metodo="POST"):
     cab = {"Authorization": "Bearer " + token} if token else {}
-    with urllib.request.urlopen(urllib.request.Request(KAVITA + ruta, None, cab, method="POST"), timeout=60) as r:
+    with urllib.request.urlopen(urllib.request.Request(KAVITA + ruta, None, cab, method=metodo), timeout=60) as r:
         return r.read()
+
+
+def ultimo_escaneo(numero, token):
+    """Cuándo acabó el último de esa biblioteca, o None si Kavita no lo dice."""
+    try:
+        return next((x["lastScanned"] for x in json.loads(pedir("/api/Library/libraries", token, "GET")) if x["id"] == int(numero)), None)
+    except Exception:
+        return None
+
+
+def esperar(numero, token, antes, maximo=600):
+    """Lo que se pide a Kavita con otro escaneo en marcha lo retrasa 3 horas: antes de pedir otro, se espera a que acabe."""
+    fin = time.time() + maximo
+    while antes and time.time() < fin and ultimo_escaneo(numero, token) in (antes, None):
+        time.sleep(2)
 
 
 def main():
@@ -87,14 +102,17 @@ def main():
         print(f"No se puede entrar en Kavita ({type(e).__name__}): revisa KAVITA_API_KEY", flush=True)
         return 1
     fallos = 0
-    for carpeta, numero, force, marca in trabajos:
+    for i, (carpeta, numero, force, marca) in enumerate(trabajos):
         try:
+            antes = ultimo_escaneo(numero, token)
             pedir(f"/api/Library/scan?libraryId={int(numero)}&force={str(force).lower()}", token)
             # La marca lleva la hora de antes de pedirlo, y solo se guarda si Kavita lo acepta
             with open(marca, "w"):
                 pass
             os.utime(marca, (ahora, ahora))
             print(f"Escaneo de {carpeta} pedido a Kavita", flush=True)
+            if i < len(trabajos) - 1:
+                esperar(numero, token, antes)
         except Exception as e:
             fallos = 1
             print(f"Kavita no ha aceptado el escaneo de {carpeta} (biblioteca {numero}): {e}", flush=True)

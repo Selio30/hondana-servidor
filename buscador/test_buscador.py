@@ -76,13 +76,16 @@ class Kavita(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def do_POST(self):
-        self.pedidos.append((self.path, self.headers.get("Authorization")))
-        datos = json.dumps({"token": "jwt"}).encode()
+    def enviar(self, o):
+        datos = json.dumps(o).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(datos)))
         self.end_headers()
         self.wfile.write(datos)
+
+    def do_POST(self):
+        self.pedidos.append((self.path, self.headers.get("Authorization")))
+        self.enviar({"token": "jwt"})
 
 
 def modulo(archivo):
@@ -432,6 +435,28 @@ class EscaneoDeKavita(ConServicios):
             db.execute("CREATE TABLE capitulo(ruta TEXT, revisado REAL)")
         self.assertEqual(["/api/Library/scan?libraryId=2&force=false"], self.escanear()[1])
         self.assertEqual(2, len(self.escanear("--forzar")[1]))
+
+    def test_no_pide_un_escaneo_con_otro_en_marcha(self):
+        """Kavita lo retrasaría 3 horas."""
+        acaba, con_otro = {"1": 0, "2": 0}, []
+
+        class Lento(Kavita):            # cada escaneo dura un segundo
+            def do_GET(self):
+                self.enviar([{"id": int(n), "lastScanned": str(t if t < time.time() else 0)} for n, t in acaba.items()])
+
+            def do_POST(self):
+                if "/scan" in self.path:
+                    con_otro.append(any(t > time.time() for t in acaba.values()))
+                    acaba[re.search(r"libraryId=(\d)", self.path)[1]] = time.time() + 1
+                super().do_POST()
+
+        lento = servir(Lento)
+        self.addCleanup(lento.server_close)
+        self.addCleanup(lento.shutdown)
+        r, pedidos = self.escanear("--forzar", KAVITA_URL=f"http://127.0.0.1:{lento.server_port}")
+        self.assertEqual(2, len(pedidos), r.stdout + r.stderr)
+        self.assertEqual([False, False], con_otro)
+
     def test_sin_clave_no_hace_nada_y_nunca_la_escribe(self):
         self.assertEqual([], self.escanear(KAVITA_API_KEY="")[1])
         r, _ = self.escanear(KAVITA_URL="http://127.0.0.1:9")
