@@ -252,6 +252,13 @@ class DetrasDelProxy(Servicio):
         self.assertEqual(self.pide("GET", "/api/ping", Authorization="Bearer " + CLAVE, X_Real_IP="10.0.0.1")[0], 429)
         self.assertEqual(self.pide("GET", "/api/ping", Authorization="Bearer " + CLAVE, X_Real_IP="10.0.0.2")[0], 200)
 
+    def test_tambien_si_el_proxy_solo_envia_x_forwarded_for(self):
+        """Es lo que hace Caddy."""
+        for _ in range(R.MAX_FALLOS):
+            self.pide("GET", "/api/ping", Authorization="Bearer mala", X_Forwarded_For="10.0.0.1")
+        self.assertEqual(self.pide("GET", "/api/ping", Authorization="Bearer " + CLAVE, X_Forwarded_For="10.0.0.1")[0], 429)
+        self.assertEqual(self.pide("GET", "/api/ping", Authorization="Bearer " + CLAVE, X_Forwarded_For="10.0.0.2")[0], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

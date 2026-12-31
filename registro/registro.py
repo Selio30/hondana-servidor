@@ -482,7 +482,9 @@ def servicio(registro, clave, proxy=None, portadas=Portadas()):
 
         def ip(self):
             ip = self.client_address[0]
-            return (self.headers.get("X-Real-IP") or ip) if proxy and ip == proxy else ip
+            if proxy and ip == proxy:       # Caddy no envía X-Real-IP
+                ip = self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For", ip).split(",")[0].strip()
+            return ip
 
         def bloqueada(self):
             with candado:
