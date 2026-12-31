@@ -624,6 +624,25 @@ class LasQueTerminan(Caso):
         self.assertEqual({"id": "al2", "estado": "terminada", "capitulos": 12}, json.loads(guardado[-1])["series"][0]["obra"])
 
 
+class ProbarElAviso(Caso):
+    """--probar-aviso solo dice que funcionan si de verdad ha llegado."""
+
+    def probar(self, telegram, enviar=None):
+        with mock.patch.object(sys, "argv", ["manga-add", "--probar-aviso"]), mock.patch.object(b, "TELEGRAM", telegram), mock.patch.object(b, "AVISOS", []), \
+                mock.patch.object(b.urllib.request, "urlopen", side_effect=enviar) as enviado, self.assertRaises(SystemExit) as fin:
+            self.callado(b.main)
+        return fin.exception.code, enviado.call_count
+
+    def test_sin_configurar_lo_dice(self):
+        codigo, enviados = self.probar(("", ""))
+        self.assertIn("TELEGRAM_TOKEN", codigo)
+        self.assertEqual(0, enviados)
+
+    def test_si_telegram_no_lo_acepta_tambien(self):
+        self.assertIn("No ha llegado", self.probar(("mal", "1"), OSError("401"))[0])
+        self.assertEqual((0, 1), self.probar(("bien", "1")))
+
+
 class EnElDisco(Caso):
     """Lo que se cambia en los capítulos ya bajados."""
 

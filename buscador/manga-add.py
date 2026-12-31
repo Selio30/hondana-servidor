@@ -1714,9 +1714,11 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX)
     est = leer_estado()
     if a.probar_aviso:
+        if not all(TELEGRAM):
+            sys.exit("Sin TELEGRAM_TOKEN y TELEGRAM_CHAT en .env no se envía nada: los avisos solo quedan en el registro del contenedor.")
         avisar("✅ Prueba: los avisos del sistema de manga funcionan")
         enviar_avisos()
-        return
+        sys.exit("No ha llegado: revisa TELEGRAM_TOKEN y TELEGRAM_CHAT." if AVISOS else 0)
     if a.quitar:
         quitar(est, a.quitar, a.confirmar)
         return
