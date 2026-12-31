@@ -61,7 +61,7 @@ docker compose up -d
 
 **4. Prepara Suwayomi**, en `http://TU-SERVIDOR:4567`. Añade en sus ajustes el repositorio de extensiones que quieras usar e instala las fuentes en español.
 
-**5. Prepara Kavita**, en `http://TU-SERVIDOR:5000`. Crea tu usuario y dos bibliotecas, en este orden: una de tipo manga con la carpeta `/manga` y otra de novela ligera con `/novelas`. Copia tu API key, de los ajustes de tu usuario, a `KAVITA_API_KEY` en `.env`, y aplícalo:
+**5. Prepara Kavita**, en `http://TU-SERVIDOR:5000`. La primera vez tarda un minuto en contestar. Crea tu usuario y dos bibliotecas, en este orden: una de tipo manga con la carpeta `/manga` y otra de novela ligera con `/novelas`. En las dos, pon *Folder Watching* en *Off*: si no, Kavita enseña los capítulos nuevos antes de que [se revisen](#la-revisión-de-los-capítulos). Copia la clave *OPDS*, de *Settings → Auth Keys / OPDS*, a `KAVITA_API_KEY` en `.env`, y aplícalo:
 
 ```sh
 docker compose up -d                      # sin Komf
@@ -148,7 +148,7 @@ Lo que se decide para cada serie queda en `datos/buscador/series.json`. También
 
 ## Opcional
 
-- **Novelas ligeras**: con `NOVELAS=si` y `docker compose build`, el buscador añade novelas con [lightnovel-crawler](https://github.com/dipu-bd/lightnovel-crawler), por enlace o, si pones `NOVELAS_FUENTES`, también por título. La imagen ocupa bastante más.
+- **Novelas ligeras**: con `NOVELAS=si` y `docker compose up -d --build`, el buscador añade novelas con [lightnovel-crawler](https://github.com/dipu-bd/lightnovel-crawler), por enlace o, si pones `NOVELAS_FUENTES`, también por título. La imagen ocupa bastante más.
 - **Avisos por Telegram** al terminar las descargas y cuando la revisión cambia algo: `TELEGRAM_TOKEN` y `TELEGRAM_CHAT`. Se prueban con `docker compose exec buscador manga-add --probar-aviso`.
 - **Webcómics con imágenes de más**: hay fuentes que meten en cada capítulo anuncios o portadas de otros cómics. Pon sus números en `FUENTES_CON_SOBRAS` y se quitarán.
 - **Cloudflare WARP** para las conexiones de Suwayomi: `docker compose -f docker-compose.yml -f docker-compose.warp.yml up -d`.
