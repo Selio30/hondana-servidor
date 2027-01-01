@@ -68,7 +68,7 @@ docker compose up -d                      # sin Komf
 docker compose --profile fichas up -d     # con Komf
 ```
 
-Komf completa lo que vaya llegando y, poco a poco, lo que ya estuviera en Kavita: unas veinte series cada diez minutos. Tras cada escaneo se conservan su portada, su estado, su año y sus etiquetas; la sinopsis, los autores y los géneros vuelven a ser los de la fuente, que están en español.
+Komf completa lo que vaya llegando y, poco a poco, lo que ya estuviera en Kavita: unas veinte series cada diez minutos. Tras cada escaneo se conservan su portada, su estado, su año y sus etiquetas. La sinopsis, los autores y los géneros son los de la fuente, que están en español; las novelas no traen géneros, y llevan los de Komf.
 
 **6. Elige las fuentes que van primero**, si quieres. Esto enseña el número de cada una; las que pongas en `FUENTES_ESPANA` tienen prioridad:
 
@@ -176,6 +176,7 @@ docker compose logs -f tareas                                        # lo que se
 - **Copia** las carpetas `datos/` y `biblioteca/` y el archivo `.env`. Para que las bases de datos queden bien, para antes los servicios con `docker compose stop`.
 - **Actualiza** con `git pull && docker compose pull --ignore-buildable && docker compose up -d --build`. Haz antes una copia: Kavita y Suwayomi cambian a veces su base de datos y no se puede volver atrás.
 - **Para empezar con un Kavita de cero**, páralo todo con `docker compose --profile fichas down`, borra `datos/kavita` y `datos/komf/database.sqlite`, y repite los pasos 3 y 5, con las bibliotecas en el mismo orden. Pon la clave nueva también en la app. Con Hondana 0.14.13 o posterior, cada serie sigue con lo leído y lo descargado; en el registro sigue con su historial, y Komf vuelve a completar las fichas. Se reconocen por el título.
+- **Si ya usabas Komf**, copia otra vez su configuración con `cp komf/application.yml datos/komf/` y reinícialo con `docker compose restart komf`. Con la de antes pone la sinopsis en inglés cada vez que llega un capítulo. Si la habías modificado, vuelve a hacer tus cambios en la nueva.
 - **Si vienes de una versión sin revisión de capítulos**, al actualizar se repasará lo que ya tenías y se irá cambiando lo que esté mal. Para verlo antes, para `tareas` y pide un informe con `revisar-capitulos --informe`.
 
 ## Para desarrollar

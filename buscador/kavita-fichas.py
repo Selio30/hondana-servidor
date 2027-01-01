@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pide a Komf las fichas de las series que no tienen: portada, sinopsis, géneros… Si Komf no está en marcha, no hace nada.
+"""Pide a Komf las fichas de las series que no tienen: portada, estado, etiquetas… Si Komf no está en marcha, no hace nada.
 
 Komf solo completa lo que llega mientras está conectado, y si entonces falla un catálogo no lo vuelve a intentar. Lo que ya estaba en Kavita, porque Komf
 se ha puesto después o porque Kavita se ha instalado de cero, se quedaría como venga en sus archivos. A las que ya tienen una portada puesta o enlaces a un

@@ -1,4 +1,6 @@
-# Completa las fichas de Kavita con sinopsis, géneros, estado y portadas. La dirección y la clave de Kavita van en docker-compose.yml y .env.
+# Completa las fichas de Kavita con el estado, el año, las etiquetas y la portada. La dirección y la clave de Kavita van en docker-compose.yml y .env.
+# Cada vez que llega un capítulo, Komf lo pone todo otra vez encima de lo que haya. Por eso no toca la sinopsis, los autores ni los géneros, que los trae
+# el archivo en español.
 kavita:
   eventListener:
     enabled: true
@@ -6,7 +8,6 @@ kavita:
     default:
       aggregate: true
       mergeTags: true
-      mergeGenres: true
       seriesCovers: true
       postProcessing:
         seriesTitle: true
@@ -29,7 +30,28 @@ metadataProviders:
   defaultProviders:
     mangaUpdates:
       enabled: true
+      seriesMetadata:
+        summary: false
+        authors: false
+        genres: false
     aniList:
       priority: 20
       enabled: true
+      seriesMetadata:
+        summary: false
+        authors: false
+        genres: false
+  libraryProviders:
+    "2":              # también la de novelas. Sus archivos no traen géneros: se quedan los de Komf
+      mangaUpdates:
+        enabled: true
+        seriesMetadata:
+          summary: false
+          authors: false
+      aniList:
+        priority: 20
+        enabled: true
+        seriesMetadata:
+          summary: false
+          authors: false
 logLevel: "WARN"

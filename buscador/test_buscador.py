@@ -560,12 +560,12 @@ class LoDeKomfTrasEscanear(ConServicios):
 
     def acabar(self):
         for s in self.series.values():
-            s["ficha"] |= {c: v for c, v in self.ARCHIVO.items() if not s["ficha"][c + "Locked"]}
+            s["ficha"] |= {c: v for c, v in (self.ARCHIVO | s["archivo"]).items() if not s["ficha"][c + "Locked"]}
         self.mientras()
         self.escaneado += 1
 
     def pon(self, n, *bloqueados, enlaces=ENLACES, **mas):
-        self.series[n] = {"libraryId": 1, "lastChapterAddedUtc": "2026-01-02", "ficha": {
+        self.series[n] = {"libraryId": 1, "lastChapterAddedUtc": "2026-01-02", "archivo": {}, "ficha": {
             "seriesId": n, "webLinks": enlaces, **self.ARCHIVO, **(self.KOMF if enlaces == self.ENLACES else {}), **mas, **{c + "Locked": c in bloqueados for c in self.ARCHIVO}}}
 
     def tiene(self, n):
@@ -593,6 +593,16 @@ class LoDeKomfTrasEscanear(ConServicios):
             self.assertEqual((self.KOMF | {"tags": []}, []), (self.tiene(3), self.pendientes()))
         self.assertEqual("Escaneo de mangas pedido a Kavita\nDevueltos el estado, el año y las etiquetas de Komf a 2 series\n", self.r.stdout)
         self.assertEqual(2, len(self.escaneos))
+
+    def test_si_el_archivo_no_trae_generos_se_conservan_los_de_komf(self):
+        """Como los de las novelas."""
+        de_komf = [{"id": 2, "title": "Mystery"}]
+        self.pon(1, genres=de_komf), self.pon(2, genres=de_komf), self.pon(3, "genres", genres=[])
+        self.series[1]["archivo"] = self.series[3]["archivo"] = {"genres": []}
+        for _ in range(2):
+            self.escanear()
+            self.assertEqual([de_komf, self.ARCHIVO["genres"], []], [self.series[n]["ficha"]["genres"] for n in (1, 2, 3)])
+            self.assertEqual(self.KOMF, self.tiene(1))
 
     def test_a_las_que_tienen_capitulos_nuevos_las_completa_komf(self):
         self.pon(1)
@@ -767,7 +777,7 @@ class FichasDeKomf(ConServicios):
     def pon(self, *ids, biblioteca=1, portada=False, enlaces="", creada="2026-01-02T10:00:00", etiquetas=(), **mas):
         self.series |= {i: dict(biblioteca=biblioteca, portada=portada, creada=creada, ficha={
             "seriesId": i, "webLinks": enlaces, "tags": [{"id": 3, "title": t} for t in etiquetas], "publicationStatus": 0, "releaseYear": 2019, "summary": "Del archivo",
-            "tagsLocked": False, "publicationStatusLocked": False, "releaseYearLocked": False} | mas) for i in ids}
+            "genres": [], "tagsLocked": False, "publicationStatusLocked": False, "releaseYearLocked": False, "genresLocked": False} | mas) for i in ids}
 
     def pasada(self, *args, horas=0, **env):
         """Las series que se piden a Komf en una pasada, [horas] después de la anterior."""

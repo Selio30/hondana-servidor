@@ -9,8 +9,8 @@ haría una serie con cada uno. Si algo de eso no se puede todavía, se deja para
 
 El escaneo rehace las fichas con lo que traen los archivos, y les quita el estado, el año y las etiquetas que hubiera puesto Komf. Se
 apuntan antes y, cuando acaba, se devuelven; la sinopsis, los autores y los géneros se quedan con los del archivo, que están en español.
-Bloquearlos en Kavita no sirve: Komf tampoco podría cambiar el estado cuando la obra termine. En cada pasada se mira además si ha habido
-otro escaneo, porque se puede pedir también desde Kavita.
+Las novelas no traen géneros, así que se les devuelven también. Bloquearlo en Kavita no sirve: Komf tampoco podría cambiar el estado
+cuando la obra termine. En cada pasada se mira además si ha habido otro escaneo, porque se puede pedir también desde Kavita.
 
 Variables: KAVITA_URL, KAVITA_API_KEY, KOMF_URL y, si no son la 1 y la 2, KAVITA_BIBLIOTECA_MANGA y KAVITA_BIBLIOTECA_NOVELAS. Sin la clave no
 hace nada.
@@ -160,7 +160,7 @@ def de_komf(numero, token):
             except urllib.error.HTTPError:
                 continue
             if completada(f) and (f["tags"] or f["publicationStatus"]):
-                tienen[clave(s)] = {"capitulo": s["lastChapterAddedUtc"]} | {c: f[c] for c in (*DE_KOMF, "webLinks")}
+                tienen[clave(s)] = {"capitulo": s["lastChapterAddedUtc"]} | {c: f[c] for c in (*DE_KOMF, "genres", "webLinks")}
     return tienen
 
 
@@ -169,7 +169,7 @@ def apuntada(s, f, apuntado, komf):
     vez, si está en marcha: quizá ha terminado."""
     a = apuntado.get(str(s["libraryId"]), {"series": {}})["series"].get(clave(s))
     if a and a["webLinks"] == f["webLinks"] and (a["capitulo"] == s["lastChapterAddedUtc"] or not komf):
-        return {c: a[c] for c in DE_KOMF}
+        return {c: a[c] for c in DE_KOMF} | ({} if f["genres"] else {"genres": a.get("genres", [])})
 
 
 def devolver(numero, token, fin=0):
