@@ -764,14 +764,18 @@ def numerados(est):
 
 def unificar_series(est):
     """Pone en el ComicInfo de cada CBZ el título común de la serie para que Kavita
-    junte en una sola serie los capítulos de distintas fuentes, y el número que tiene en ella."""
+    junte en una sola serie los capítulos de distintas fuentes, y el número que tiene en ella.
+    De qué serie es cada uno lo dice su carpeta, que lleva el nombre de la fuente y el título de la ficha. El que trae dentro no basta: puede ser
+    el común de una serie que después se ha juntado con otra, y hay obras distintas que se llaman igual en dos fuentes."""
     puestos = numerados(est)
     con_numeros = {normalizar(m["titulo"]) for s in est["series"] if s.get("numeracion") for m in s["espana"] + s["latam"]}
     firma = json.dumps(sorted(puestos.items()))
-    mapa = {}
+    mapa, de_carpeta = {}, {}
     for s in est["series"]:
         for m in s["espana"] + s["latam"]:
             mapa[normalizar(m["titulo"])] = s["titulo"]
+            clave = normalizar(m["fuente"].removesuffix(" ES")), nombre_valido(m["titulo"])             # la de «Uno ES» es «Uno (ES)»
+            de_carpeta[clave] = s["titulo"] if de_carpeta.get(clave) in (None, s["titulo"]) else ""     # si la tienen dos, no se sabe
     cache = {}
     if os.path.exists(CACHE_CI):
         with open(CACHE_CI) as f:
@@ -781,8 +785,10 @@ def unificar_series(est):
     releer = con_numeros if cache.get("numeracion") != firma else set()
     cambiados = 0
     for ruta in glob.glob(os.path.join(BIBLIO, "*", "*", "*.cbz")):
-        mt = os.path.getmtime(ruta)
-        if cache.get(ruta, [0])[0] == mt and not SIN_CENSURA.search(os.path.basename(ruta)) and normalizar(os.path.basename(os.path.dirname(ruta))) not in releer:
+        mt, (fuente, carpeta) = os.path.getmtime(ruta), ruta.split(os.sep)[-3:-1]
+        suyo, visto = de_carpeta.get((normalizar(fuente.rpartition(" (")[0].removesuffix(" ES")), carpeta)), cache.get(ruta, [0, ""])
+        al_dia = visto[0] == mt and (not suyo or visto[1] in ("", escapar(suyo)))           # sin título dentro no hay nada que cambiar
+        if al_dia and not SIN_CENSURA.search(os.path.basename(ruta)) and normalizar(carpeta) not in releer:
             continue
         nuevo = ""
         try:
@@ -791,7 +797,7 @@ def unificar_series(est):
             nuevo = xml
             m = re.search(r"<Series>(.*?)</Series>", nuevo, re.S)
             if m:
-                bueno = mapa.get(normalizar(html.unescape(m.group(1))))
+                bueno = suyo or mapa.get(normalizar(html.unescape(m.group(1))))
                 if bueno and escapar(bueno) != m.group(1):
                     nuevo = nuevo.replace(m.group(0), f"<Series>{escapar(bueno)}</Series>")
             t, num = re.search(r"<Title>(.*?)</Title>", nuevo, re.S), re.search(r"<Number>(.*?)</Number>", nuevo, re.S)

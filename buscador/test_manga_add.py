@@ -1,5 +1,5 @@
 """Pruebas de manga-add.py por dentro, sin red: qué capítulo se elige de cada número, de qué fuentes sale una obra y qué se guarda."""
-import contextlib, importlib.util, io, json, os, shutil, sys, tempfile, threading, time, types, unittest, zipfile
+import contextlib, html, importlib.util, io, json, os, re, shutil, sys, tempfile, threading, time, types, unittest, zipfile
 from unittest import mock
 
 from test_catalogo import Catalogos, ficha
@@ -657,8 +657,18 @@ class EnElDisco(Caso):
             z.writestr("001.jpg", b"A" * 500)
         return ruta
 
-    def unificar(self, titulo):
-        self.callado(b.unificar_series, {"series": [{"titulo": "Ookami", "espana": [], "latam": [{"id": 2, "titulo": titulo, "fuente": "Dos"}]}]})
+    def unificar(self, series):
+        """[series]: {título común: [(fuente, título de su ficha), …]}, o solo el de la ficha que tiene «Ookami» en Dos."""
+        series = {"Ookami": [("Dos", series)]} if isinstance(series, str) else series
+        self.callado(b.unificar_series, {"series": [{"titulo": t, "espana": [], "latam": [{"id": 2, "titulo": x, "fuente": f} for f, x in fichas]} for t, fichas in series.items()]})
+
+    def en_kavita(self, *rutas):
+        """La serie de cada uno, que es la que lleva dentro."""
+        res = []
+        for ruta in rutas:
+            with zipfile.ZipFile(ruta) as z:
+                res.append(html.unescape(re.search("<Series>(.*?)</Series>", z.read("ComicInfo.xml").decode())[1]))
+        return res
 
     def test_un_titulo_con_signos_tambien_se_unifica(self):
         ruta = self.cbz("Spice & Wolf <3")
@@ -679,6 +689,30 @@ class EnElDisco(Caso):
         os.remove(rutas[0])
         self.unificar("El lobo")
         self.assertEqual(sorted(rutas[6:]), b.repetidos())
+
+    def test_al_juntarse_dos_series_se_juntan_sus_capitulos(self):
+        """La segunda lleva el título que le puso el catálogo, que no es el de ninguna ficha: se sabe de quién es por la carpeta."""
+        una, otra = ("Dos", "Spice & Wolf"), ("Uno ES", "¿El lobo?: la especia")
+        rutas = self.cbz("Spice & Wolf"), self.cbz("¿El lobo?: la especia", "Uno (ES)")
+        with open(self.cbz("Spice & Wolf", n=2), "wb") as f:
+            f.write(b"esto no es un CBZ")
+        self.unificar({"Spice & Wolf": [una], "Ookami": [otra]})
+        self.assertEqual(["Spice & Wolf", "Ookami"], self.en_kavita(*rutas))
+        self.unificar({"Spice & Wolf": [una, otra]})
+        self.assertEqual(["Spice & Wolf", "Spice & Wolf"], self.en_kavita(*rutas))
+        with mock.patch.object(b.zipfile, "ZipFile") as abrir:
+            self.unificar({"Spice & Wolf": [una, otra]})
+        self.assertEqual(0, abrir.call_count, "ya llevan el que toca, y el roto no tiene arreglo")
+
+    def test_dos_obras_que_se_llaman_igual_no_se_juntan(self):
+        """La fuente «Tres/Manga ES» se llama así; «Uno ES» es «Uno», de España."""
+        manga, webcomic = ("Tres/Manga ES", "One Punch Man"), ("Uno ES", "One Punch Man")
+        rutas = [self.cbz("One Punch Man", "Tres_Manga ES (ES)")]
+        self.unificar({"One Punch-Man": [manga]})
+        rutas += self.cbz("One Punch Man", "Tres_Manga ES (ES)", 2), self.cbz("One Punch Man", "Uno (ES)")
+        for mas in {}, {"La misma": [manga]}:               # si una ficha está en dos series, lo suyo se queda donde estaba
+            self.unificar({"One Punch-Man": [manga], "One Punch-Man (ONE)": [webcomic]} | mas)
+            self.assertEqual(["One Punch-Man", "One Punch-Man", "One Punch-Man (ONE)"], self.en_kavita(*rutas), mas)
 
     def test_un_archivo_danado_no_deja_restos(self):
         ruta = self.cbz("Otro título")
