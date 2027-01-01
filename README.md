@@ -68,6 +68,8 @@ docker compose up -d                      # sin Komf
 docker compose --profile fichas up -d     # con Komf
 ```
 
+Komf completa lo que vaya llegando y, poco a poco, lo que ya estuviera en Kavita: unas veinte series cada diez minutos.
+
 **6. Elige las fuentes que van primero**, si quieres. Esto enseña el número de cada una; las que pongas en `FUENTES_ESPANA` tienen prioridad:
 
 ```sh
@@ -80,7 +82,7 @@ En Hondana, **Más → Ajustes → Servidores y seguimiento**:
 
 | En la app | Dirección | Con qué se entra |
 |-----------|-----------|------------------|
-| Kavita | `http://TU-SERVIDOR:5000` | La API key de Kavita |
+| Kavita | `http://TU-SERVIDOR:5000` | La clave *OPDS* del paso 5 |
 | Suwayomi-server | `http://TU-SERVIDOR:4567` | `SUWAYOMI_USUARIO` y `SUWAYOMI_CLAVE` |
 | Buscador de mangas | `http://TU-SERVIDOR:8091` | `BUSCADOR_USUARIO` y `BUSCADOR_CLAVE` |
 | Registro de lectura | `http://TU-SERVIDOR:8092` | La clave que se crea sola la primera vez |
@@ -165,6 +167,7 @@ docker compose exec buscador revisar-capitulos --informe "título"    # qué se 
 docker compose exec buscador revisar-capitulos --aceptar ID          # dar por bueno un capítulo descartado
 docker compose exec buscador revisar-capitulos --espana "título"     # buscarla ahora en tus fuentes de España
 docker compose exec buscador python3 kavita-escanear.py --forzar     # que Kavita lo revise todo
+docker compose exec buscador python3 kavita-fichas.py --forzar       # que Komf complete ya todas las fichas que falten
 docker compose logs -f tareas                                        # lo que se hace solo
 ```
 
@@ -172,6 +175,7 @@ docker compose logs -f tareas                                        # lo que se
 
 - **Copia** las carpetas `datos/` y `biblioteca/` y el archivo `.env`. Para que las bases de datos queden bien, para antes los servicios con `docker compose stop`.
 - **Actualiza** con `git pull && docker compose pull --ignore-buildable && docker compose up -d --build`. Haz antes una copia: Kavita y Suwayomi cambian a veces su base de datos y no se puede volver atrás.
+- **Para empezar con un Kavita de cero**, páralo todo con `docker compose --profile fichas down`, borra `datos/kavita` y `datos/komf/database.sqlite`, y repite los pasos 3 y 5, con las bibliotecas en el mismo orden. Pon la clave nueva también en la app. Con Hondana 0.14.13 o posterior, cada serie sigue con lo leído y lo descargado; en el registro sigue con su historial, y Komf vuelve a completar las fichas. Se reconocen por el título.
 - **Si vienes de una versión sin revisión de capítulos**, al actualizar se repasará lo que ya tenías y se irá cambiando lo que esté mal. Para verlo antes, para `tareas` y pide un informe con `revisar-capitulos --informe`.
 
 ## Para desarrollar

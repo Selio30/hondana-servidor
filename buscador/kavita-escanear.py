@@ -54,10 +54,16 @@ def listos(forzar):
         return forzar
 
 
-def pedir(ruta, token=None, metodo="POST"):
-    cab = {"Authorization": "Bearer " + token} if token else {}
-    with urllib.request.urlopen(urllib.request.Request(KAVITA + ruta, None, cab, method=metodo), timeout=60) as r:
+def pedir(ruta, token=None, metodo="POST", cuerpo=None):
+    cab = {"Content-Type": "application/json"} if cuerpo else {}
+    if token:
+        cab["Authorization"] = "Bearer " + token
+    with urllib.request.urlopen(urllib.request.Request(KAVITA + ruta, json.dumps(cuerpo).encode() if cuerpo else None, cab, method=metodo), timeout=60) as r:
         return r.read()
+
+
+def entrar():
+    return json.loads(pedir("/api/Plugin/authenticate?" + urllib.parse.urlencode({"apiKey": CLAVE, "pluginName": "hondana-servidor"})))["token"]
 
 
 def ultimo_escaneo(numero, token):
@@ -96,8 +102,7 @@ def main():
         return 0
     ahora = time.time()           # después de unificar, que también cambia archivos
     try:
-        q = urllib.parse.urlencode({"apiKey": CLAVE, "pluginName": "hondana-servidor"})
-        token = json.loads(pedir("/api/Plugin/authenticate?" + q))["token"]
+        token = entrar()
     except Exception as e:   # sin la dirección, que lleva la clave
         print(f"No se puede entrar en Kavita ({type(e).__name__}): revisa KAVITA_API_KEY", flush=True)
         return 1

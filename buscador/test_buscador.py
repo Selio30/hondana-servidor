@@ -3,7 +3,7 @@
 Las de «ContratoPorObra» y «ContratoConHondana» leen las páginas igual que la app (FinderPages, en MangaFinder.kt). Si fallan, la app tampoco
 las entendería.
 """
-import contextlib, html, http.client, importlib.util, io, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
+import contextlib, fcntl, html, http.client, importlib.util, io, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -128,7 +128,7 @@ class ConServicios(unittest.TestCase):
                     "BUSCADOR_USUARIO": "lector", "BUSCADOR_CLAVE": "una-clave-larga", "SUWAYOMI_USUARIO": "suwa", "SUWAYOMI_CLAVE": "yomi",
                     "SUWAYOMI_URL": f"http://127.0.0.1:{self.suwayomi.server_port}", "KAVITA_URL": f"http://127.0.0.1:{self.kavita.server_port}",
                     "KAVITA_API_KEY": "clave-kavita", "FUENTES_ESPANA": "111", "FUENTES_CON_SOBRAS": "", "PYTHONIOENCODING": "utf-8",
-                    "https_proxy": "http://127.0.0.1:9", "TELEGRAM_TOKEN": "", "TELEGRAM_CHAT": "", "NOVELAS_FUENTES": ""}
+                    "https_proxy": "http://127.0.0.1:9", "TELEGRAM_TOKEN": "", "TELEGRAM_CHAT": "", "NOVELAS_FUENTES": "", "KOMF_URL": "http://127.0.0.1:9", "KOMF_PAUSA": "0"}
 
     def orden(self, *args, **env):
         return subprocess.run([sys.executable, *args], cwd=APP, env={**self.env, **env}, capture_output=True, text=True, encoding="utf-8", timeout=60)
@@ -506,6 +506,121 @@ class EscaneoDeKavita(ConServicios):
         r, _ = self.escanear(KAVITA_URL="http://127.0.0.1:9")
         self.assertEqual(1, r.returncode)
         self.assertNotIn("clave-kavita", r.stdout + r.stderr)
+
+
+class FichasDeKomf(ConServicios):
+    def setUp(self):
+        super().setUp()
+        self.series, self.pedidas, self.miradas, self.codigo = {}, [], [], 200
+        prueba = self
+
+        class KavitaConSeries(Kavita):
+            def do_GET(self):
+                n = int(re.search(r"/api/Series/metadata\?seriesId=(\d+)", self.path)[1])
+                prueba.miradas.append(n)
+                self.enviar({"webLinks": prueba.series[n]["enlaces"]})
+
+            def do_POST(self):
+                cuerpo = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if m := re.fullmatch(r"/api/Series/v2\?PageNumber=(\d+)&PageSize=(\d+)", self.path):
+                    json.loads(cuerpo)
+                    n, t = int(m[1]), int(m[2])
+                    return self.enviar([{"id": i, "name": f"Serie {i}", "libraryId": s["biblioteca"], "created": s["creada"], "coverImageLocked": s["portada"]}
+                                        for i, s in sorted(prueba.series.items())][(n - 1) * t:n * t])
+                super().do_POST()
+
+        class Komf(Kavita):
+            def do_POST(self):
+                prueba.pedidas.append(self.path)
+                if prueba.codigo != 200:
+                    return self.send_error(prueba.codigo)
+                self.enviar({"jobId": "1"})
+
+        for nombre, manejador in (("KAVITA_URL", KavitaConSeries), ("KOMF_URL", Komf)):
+            s = servir(manejador)
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+            self.env[nombre] = f"http://127.0.0.1:{s.server_port}"
+
+    def pon(self, *ids, biblioteca=1, portada=False, enlaces="", creada="2026-01-02T10:00:00"):
+        self.series |= {i: dict(biblioteca=biblioteca, portada=portada, enlaces=enlaces, creada=creada) for i in ids}
+
+    def pasada(self, *args, horas=0, **env):
+        """Las series que se piden a Komf en una pasada, [horas] después de la anterior."""
+        ruta = os.path.join(self.datos, "fichas.json")
+        if horas:
+            with open(ruta, encoding="utf-8") as f:
+                hay = json.load(f)
+            with open(ruta, "w", encoding="utf-8") as f:
+                json.dump({c: [n, t - horas * 3600] for c, (n, t) in hay.items()}, f)
+        self.pedidas.clear()
+        self.r = self.orden("kavita-fichas.py", *args, **env)
+        return [int(p.rsplit("/", 1)[1]) for p in self.pedidas]
+
+    def test_pide_las_que_faltan_y_solo_esas(self):
+        self.pon(1, portada=True)
+        self.pon(2, enlaces="https://fuente.example/x,https://www.mangaupdates.com/series/abc")
+        self.pon(3, enlaces="https://fuente.example/x")     # la dirección de la fuente, no de un catálogo
+        self.pon(4, biblioteca=2)
+        self.pon(5, biblioteca=7)
+        self.assertEqual([], self.pasada(), "si acaban de llegar, las está haciendo Komf")
+        self.assertEqual([3, 4], self.pasada())
+        self.assertEqual(["/api/kavita/metadata/match/library/1/series/3", "/api/kavita/metadata/match/library/2/series/4"], self.pedidas)
+        self.assertEqual("Fichas pedidas a Komf: Serie 3, Serie 4\n", self.r.stdout, self.r.stderr)
+        self.series[3]["portada"] = True
+        self.assertEqual([[], [4], [], [4], []], [self.pasada(horas=h) for h in (0, 1, 1, 24, 999)], "a la que no encuentra, tres veces en total")
+        self.assertEqual((0, 1), (self.miradas.count(1), self.miradas.count(2)), "las que ya la tienen no se vuelven a mirar")
+
+    def test_si_kavita_se_instala_de_cero_se_vuelven_a_pedir(self):
+        self.pon(1)
+        self.assertEqual([[], [1], [], [1], []], [self.pasada(horas=h) for h in (0, 0, 0, 1, 1)])
+        self.pon(1, creada="2026-05-06T10:00:00")
+        self.assertEqual([[], [1]], [self.pasada(), self.pasada()])
+
+    def test_van_unas_pocas_cada_vez(self):
+        self.pon(*range(1, 131))
+        self.assertEqual([], self.pasada())
+        self.assertEqual([list(range(1, 21)), list(range(21, 41))], [self.pasada(), self.pasada()])
+        self.assertIn("Serie 21, Serie 22, Serie 23, Serie 24, Serie 25 y 15 más", self.r.stdout)
+        self.assertEqual(list(range(1, 131)), self.pasada("--forzar"), "ahora, todas")
+        self.series.clear()
+        self.assertEqual([], self.pasada("--forzar"))
+        self.assertIn("no falta nada", self.r.stdout)
+
+    def test_si_komf_falla_no_cuenta(self):
+        self.pon(1)
+        self.pasada()
+        self.codigo = 500
+        self.assertEqual([[1], [1]], [self.pasada(), self.pasada()])
+        self.assertIn("No se ha podido pedir la ficha de Serie 1", self.r.stdout)
+        self.codigo = 200
+        self.assertEqual([[1], []], [self.pasada(), self.pasada()])
+
+    def test_si_komf_no_hace_mas_que_fallar_se_deja_para_otra_vez(self):
+        self.pon(*range(1, 51))
+        self.pasada()
+        self.codigo = 500
+        self.assertEqual([[1, 2, 3]] * 2, [self.pasada(), self.pasada("--forzar")])
+
+    def test_no_van_dos_a_la_vez(self):
+        self.pon(1)
+        self.pasada()
+        with open(os.path.join(self.datos, ".fichas.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual([], self.pasada())
+        self.assertEqual([1], self.pasada())
+
+    def test_sin_komf_o_sin_clave_no_hace_nada(self):
+        self.pon(1)
+        for env in ({"KOMF_URL": "http://127.0.0.1:9"}, {"KOMF_URL": "http://no-existe.invalid:8085"}, {"KAVITA_API_KEY": ""}):
+            self.assertEqual([], self.pasada(**env))
+            self.assertEqual((0, "", ""), (self.r.returncode, self.r.stdout, self.r.stderr), env)
+            self.assertEqual([], self.pasada("--forzar", **env))
+            self.assertRegex(self.r.stdout, "^(Komf no está en marcha|Falta KAVITA_API_KEY)", "si se pide a mano, se dice por qué no hace nada")
+        self.assertFalse(os.path.exists(os.path.join(self.datos, "fichas.json")))
+        self.pasada(KAVITA_URL="http://127.0.0.1:9")
+        self.assertEqual(1, self.r.returncode)
+        self.assertNotIn("clave-kavita", self.r.stdout + self.r.stderr)
 
 
 class Tareas(ConServicios):

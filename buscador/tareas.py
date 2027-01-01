@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Lo que se hace solo: capítulos nuevos cada 6 h, revisión de lo recién bajado, ediciones de España cada noche, escaneo de Kavita
-si hay cambios y avisos de lo que ha terminado de descargarse.
+si hay cambios, fichas que le falten a Komf y avisos de lo que ha terminado de descargarse.
 
 Cada tarea va por su cuenta y no hace esperar a las demás: la primera vez se revisa la biblioteca entera, y puede tardar horas. Si
 dos coinciden, los programas se esperan entre ellos con sus candados."""
@@ -13,6 +13,7 @@ TAREAS = [
     ("avisos y reintentos", ["manga-add.py", "--comprobar-avisos"], 3 * MIN, 5 * MIN),
     ("revisión de capítulos", ["revisar-capitulos.py", "--nuevos"], 4 * MIN, 5 * MIN),
     ("escaneo de Kavita", ["kavita-escanear.py"], 5 * MIN, 10 * MIN),
+    ("fichas que falten", ["kavita-fichas.py"], 8 * MIN, 10 * MIN),
     ("mangas", ["manga-add.py", "--sincronizar"], 15 * MIN, 6 * HORA),
     ("novelas", ["manga-novela.py", "--sincronizar"], 20 * MIN, 6 * HORA),
     ("ediciones de España", ["revisar-capitulos.py", "--espana", "10"], 2 * HORA, "04:40"),     # diez series por fuente cada vez
