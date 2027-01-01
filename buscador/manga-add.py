@@ -776,14 +776,15 @@ def unificar_series(est):
     if os.path.exists(CACHE_CI):
         with open(CACHE_CI) as f:
             cache = json.load(f)
-    if cache.get("version") != 2:       # antes no se reconocían los títulos con «&»: se repasa todo una vez
+    if cache.get("version") != 3:       # antes no se apuntaba la serie ni el número, ni se reconocían los títulos con «&»: se repasa todo una vez
         cache = {}
     releer = con_numeros if cache.get("numeracion") != firma else set()
     cambiados = 0
     for ruta in glob.glob(os.path.join(BIBLIO, "*", "*", "*.cbz")):
         mt = os.path.getmtime(ruta)
-        if cache.get(ruta) == mt and not SIN_CENSURA.search(os.path.basename(ruta)) and normalizar(os.path.basename(os.path.dirname(ruta))) not in releer:
+        if cache.get(ruta, [0])[0] == mt and not SIN_CENSURA.search(os.path.basename(ruta)) and normalizar(os.path.basename(os.path.dirname(ruta))) not in releer:
             continue
+        nuevo = ""
         try:
             with zipfile.ZipFile(ruta) as z:
                 xml = z.read("ComicInfo.xml").decode("utf-8")
@@ -810,12 +811,25 @@ def unificar_series(est):
                 mt = os.path.getmtime(ruta)
         except Exception:
             pass
-        cache[ruta] = mt
-    cache = {k: v for k, v in cache.items() if os.path.exists(k)} | {"numeracion": firma, "version": 2}
+        cache[ruta] = [mt] + [x[1] if (x := re.search(f"<{campo}>(.*?)</{campo}>", nuevo, re.S)) else "" for campo in ("Series", "Number")]
+    cache = {k: v for k, v in cache.items() if os.path.exists(k)} | {"numeracion": firma, "version": 3}
     with open(CACHE_CI, "w") as f:
         json.dump(cache, f)
     if cambiados:
         print(f"ComicInfo corregido en {cambiados} capítulos")
+
+
+def repetidos():
+    """Los archivos que tienen el mismo número que otro de su serie, tal como los dejó unificar_series."""
+    grupos = {}
+    if os.path.exists(CACHE_CI):
+        with open(CACHE_CI) as f:
+            for ruta, x in json.load(f).items():
+                if isinstance(x, list):
+                    carpeta, nombre = os.path.split(ruta)
+                    serie = html.unescape(x[1]) or os.path.basename(carpeta)
+                    grupos.setdefault((normalizar(serie) or serie, x[2] or nombre), []).append(ruta)
+    return sorted(r for g in grupos.values() if len(g) > 1 for r in g)
 
 
 def unificar_antes_de_escanear(espera=60):

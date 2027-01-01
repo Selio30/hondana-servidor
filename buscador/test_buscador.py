@@ -7,6 +7,7 @@ import base64, contextlib, fcntl, hashlib, html, http.client, importlib.util, io
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
+from zipfile import ZipFile
 
 from test_catalogo import Catalogos
 
@@ -508,6 +509,112 @@ class EscaneoDeKavita(ConServicios):
         self.assertNotIn("clave-kavita", r.stdout + r.stderr)
 
 
+class NormalOForzado(ConServicios):
+    """Desde Kavita 0.9.2 basta con un escaneo normal, menos cuando la biblioteca no quedaría igual que con uno forzado."""
+
+    def setUp(self):
+        super().setUp()
+        self.version, self.escaneos, self.acabados, self.acaba, self.catalogos = "0.9.2.0", {1: [], 2: []}, {1: 0, 2: 0}, True, None
+        prueba = self
+
+        class KavitaConVersion(Kavita):
+            def do_GET(self):
+                if self.path == "/api/Server/server-info-slim":
+                    return self.enviar({"kavitaVersion": prueba.version}) if prueba.version else self.send_error(403)
+                self.enviar([{"id": n, "lastScanned": f"escaneo {x}"} for n, x in prueba.acabados.items()])
+
+            def do_POST(self):
+                if m := re.search(r"/scan\?libraryId=(\d)&force=(\w+)", self.path):
+                    prueba.escaneos[int(m[1])].append(m[2] == "true")
+                    prueba.acabados[int(m[1])] += prueba.acaba
+                super().do_POST()
+
+        class Komf(Kavita):
+            def do_GET(self):
+                prueba.assertEqual("/api/config", self.path)
+                self.enviar({"metadataProviders": prueba.catalogos}) if prueba.catalogos else self.send_error(500)
+
+        servidores = [servir(x) for x in (KavitaConVersion, Komf)]
+        for s in servidores:
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+        self.env["KAVITA_URL"], self.komf = (f"http://127.0.0.1:{s.server_port}" for s in servidores)
+
+    def capitulo(self, fuente, n, serie="El último faro"):
+        carpeta = os.path.join(self.biblioteca, "mangas", f"{fuente} (ES)", serie)
+        os.makedirs(carpeta, exist_ok=True)
+        ruta = os.path.join(carpeta, f"Capítulo {n}.cbz")
+        with ZipFile(ruta, "w") as z:
+            z.writestr("ComicInfo.xml", f"<ComicInfo><Title>Capítulo {n}</Title><Series>{serie}</Series><Number>{n}</Number></ComicInfo>")
+        return ruta
+
+    def forzados(self, veces=1, *args, **env):
+        """Si se fuerza el de los mangas en cada una de esas pasadas, una hora después de la anterior y con algo cambiado en la biblioteca."""
+        self.escaneos = {1: [], 2: []}
+        for _ in range(veces):
+            for x in ("mangas", "novelas"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.utime(os.path.join(self.datos, f".escaneo-{x}"), (time.time() - 3600,) * 2)
+            r = self.orden("kavita-escanear.py", *args, **env)
+            self.assertEqual((0, ""), (r.returncode, r.stderr))
+        self.assertLessEqual(set(self.escaneos[2]), {"--forzar" in args}, "a las novelas les basta siempre con el normal")
+        return self.escaneos[1]
+
+    def test_segun_la_version_de_kavita(self):
+        for self.version, esperado in (("0.9.1.4", [True, True]), ("0.9.1.36", [True, True]), ("0.9.2.0", [True, False, False]), ("0.10.0.1", [True, False]), ("1.0.0.0", [True, False]),
+                                       ("", [True, True]), ("la de hoy", [True, True]), ("0.9.2.0", [True, False])):
+            self.assertEqual(esperado, self.forzados(len(esperado)), self.version)
+        self.assertEqual([True, True], self.forzados(2, "--forzar"))
+        self.assertEqual([False], self.forzados())
+
+    def test_una_vez_por_semana_se_repasa_todo(self):
+        self.assertEqual([True, False], self.forzados(2))
+        marca = os.path.join(self.datos, ".escaneo-mangas")
+        with open(marca, encoding="utf-8") as f:
+            anterior = f.read()
+        with open(marca, "w", encoding="utf-8") as f:
+            f.write(anterior.replace(time.strftime("%G-%V"), "2026-01"))
+        self.assertEqual([True, False], self.forzados(2))
+
+    def test_si_el_anterior_no_llego_a_acabar(self):
+        """Kavita se puede parar a medias, y las series que se quedaran sin portada no la tendrían."""
+        os.rmdir(os.path.join(self.biblioteca, "novelas"))          # a los mangas no hay que esperarlos
+        self.forzados()
+        self.acaba = False
+        self.assertEqual([False, True, True], self.forzados(3))
+        self.acaba = True
+        self.assertEqual([True, False], self.forzados(2))
+
+    def test_si_cambia_que_numeros_estan_repetidos(self):
+        self.capitulo("Uno", 1), self.capitulo("Uno", 2)
+        self.assertEqual([True, False], self.forzados(2))
+        self.capitulo("Dos", 3), self.capitulo("Dos", 1, "Otra"), os.remove(self.capitulo("Uno", 2))
+        self.assertEqual([False], self.forzados(), "uno nuevo, otra serie y uno que se va")
+        otro = self.capitulo("Dos", 1)
+        self.assertEqual([True, False], self.forzados(2))
+        os.remove(otro)
+        self.assertEqual([True, False], self.forzados(2))
+
+    def test_mientras_komf_cambie_los_textos(self):
+        def catalogo(enabled=True, **textos):
+            return {"enabled": enabled, "seriesMetadata": {"status": True, "summary": False, "authors": False, "genres": False} | textos}
+
+        pone, no_pone = {"aniList": catalogo(), "mangaUpdates": catalogo(genres=True)}, {"aniList": catalogo(), "mal": catalogo(False, summary=True)}
+        for self.catalogos, esperado in (({"defaultProviders": pone, "libraryProviders": {}}, [True, True]), ({"defaultProviders": no_pone, "libraryProviders": {}}, [True, False]),
+                                         ({"defaultProviders": no_pone, "libraryProviders": {"2": pone}}, [False]), ({"defaultProviders": no_pone, "libraryProviders": {"1": pone}}, [True, True]),
+                                         ({"defaultProviders": pone, "libraryProviders": {"1": no_pone}}, [True, False]), (None, [True, True])):
+            self.assertEqual(esperado, self.forzados(len(esperado), KOMF_URL=self.komf), self.catalogos)
+        self.assertEqual([True, False], self.forzados(2), "sin Komf")
+
+    def test_si_no_se_sabe_se_fuerza_pero_se_pide(self):
+        self.capitulo("Uno", 1)
+        self.assertEqual([True, False], self.forzados(2))
+        for archivo, roto in ((".escaneo-mangas", "{"), ("comicinfo-cache.json", "{")):
+            with open(os.path.join(self.datos, archivo), "w") as f:
+                f.write(roto)
+            self.assertEqual([True], self.forzados(1, *(["--forzar"] if "cache" in archivo else [])), archivo)
+
+
 class LoDeKomfTrasEscanear(ConServicios):
     """Con un Kavita que en cada escaneo rehace las fichas con lo que traen los archivos, menos lo bloqueado, como el de verdad."""
     ARCHIVO = {"publicationStatus": 0, "releaseYear": 2019, "tags": [], "summary": "Del archivo", "genres": [{"id": 1, "title": "Misterio"}]}
@@ -522,6 +629,8 @@ class LoDeKomfTrasEscanear(ConServicios):
 
         class KavitaQueEscanea(Kavita):
             def do_GET(self):
+                if "/server-info-slim" in self.path:
+                    return self.enviar({"kavitaVersion": "0.9.2.0"})
                 if "/Library/libraries" in self.path:
                     if prueba.fallos:
                         prueba.fallos -= 1
@@ -591,7 +700,7 @@ class LoDeKomfTrasEscanear(ConServicios):
             self.assertFalse(any(v for c, v in self.series[1]["ficha"].items() if c.endswith("Locked")), "bloqueado, Komf no podría cambiarlo")
             self.assertEqual([1, 3], self.cambiadas, "en la que no ha completado Komf manda el archivo")
             self.assertEqual((self.KOMF | {"tags": []}, []), (self.tiene(3), self.pendientes()))
-        self.assertEqual("Escaneo de mangas pedido a Kavita\nDevueltos el estado, el año y las etiquetas de Komf a 2 series\n", self.r.stdout)
+        self.assertEqual("Escaneo forzado de mangas pedido a Kavita\nDevueltos el estado, el año y las etiquetas de Komf a 2 series\n", self.r.stdout)
         self.assertEqual(2, len(self.escaneos))
 
     def test_si_el_archivo_no_trae_generos_se_conservan_los_de_komf(self):
@@ -603,6 +712,16 @@ class LoDeKomfTrasEscanear(ConServicios):
             self.escanear()
             self.assertEqual([de_komf, self.ARCHIVO["genres"], []], [self.series[n]["ficha"]["genres"] for n in (1, 2, 3)])
             self.assertEqual(self.KOMF, self.tiene(1))
+
+    def test_uno_normal_solo_se_lo_quita_a_las_que_lee(self):
+        self.pon(1), self.pon(2)
+        sin_komf = {"KOMF_URL": "http://127.0.0.1:9"}
+        self.escanear(**sin_komf)
+        os.utime(os.path.join(self.datos, ".escaneo-mangas"), (time.time() - 3600,) * 2)
+        self.mientras = lambda: self.series[2]["ficha"].update(self.KOMF)       # esta no ha cambiado
+        self.escanear("--", **sin_komf)
+        self.assertEqual(["true", "false"], [p.split("force=")[1] for p in self.escaneos], self.r.stdout)
+        self.assertEqual(([1], self.KOMF, self.KOMF, []), (self.cambiadas, self.tiene(1), self.tiene(2), self.pendientes()))
 
     def test_a_las_que_tienen_capitulos_nuevos_las_completa_komf(self):
         self.pon(1)

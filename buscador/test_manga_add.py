@@ -646,13 +646,14 @@ class ProbarElAviso(Caso):
 class EnElDisco(Caso):
     """Lo que se cambia en los capítulos ya bajados."""
 
-    def cbz(self, titulo):
-        carpeta = os.path.join(b.BIBLIO, "Dos (ES-419)", b.nombre_valido(titulo))
-        os.makedirs(carpeta)
-        self.addCleanup(shutil.rmtree, carpeta)
-        ruta = os.path.join(carpeta, "Capítulo 1.cbz")
+    def cbz(self, titulo, fuente="Dos (ES-419)", n=1):
+        """[n]: el número, o nada si es un extra que no lo lleva."""
+        carpeta = os.path.join(b.BIBLIO, fuente, b.nombre_valido(titulo))
+        os.makedirs(carpeta, exist_ok=True)
+        self.addCleanup(shutil.rmtree, carpeta, True)
+        ruta = os.path.join(carpeta, f"Capítulo {n}.cbz")
         with zipfile.ZipFile(ruta, "w") as z:
-            z.writestr("ComicInfo.xml", f"<ComicInfo><Title>Capítulo 1</Title><Series>{b.escapar(titulo)}</Series><Number>1</Number></ComicInfo>")
+            z.writestr("ComicInfo.xml", f"<ComicInfo><Title>Capítulo {n}</Title><Series>{b.escapar(titulo)}</Series>{f'<Number>{n}</Number>' if n else ''}</ComicInfo>")
             z.writestr("001.jpg", b"A" * 500)
         return ruta
 
@@ -666,6 +667,18 @@ class EnElDisco(Caso):
         self.unificar("Spice & Wolf <3")
         with zipfile.ZipFile(ruta) as z:
             self.assertIn(b"<Series>Ookami</Series>", z.read("ComicInfo.xml"))
+
+    def test_que_archivos_comparten_numero(self):
+        """De una fuente a otra cambia el título, y cuentan con el que tienen ya unificados."""
+        rutas = [self.cbz(t, fuente, n) for t, fuente, n in (("El lobo", "Dos (ES-419)", 1), ("Ookami", "Uno (ES)", 1), ("Ookami", "Uno (ES)", 2), ("El lobo y la zorra", "Uno (ES)", 1),
+                                                            ("狼", "Uno (ES)", 1), ("狐", "Uno (ES)", 1), ("Ookami", "Uno (ES)", ""), ("Ookami", "Tres (ES)", ""))]
+        self.unificar("El lobo")
+        self.cambiar(zipfile=None)          # los que ya ha mirado no los abre otra vez
+        self.unificar("El lobo")
+        self.assertEqual(sorted(rutas[:2] + rutas[6:]), b.repetidos())
+        os.remove(rutas[0])
+        self.unificar("El lobo")
+        self.assertEqual(sorted(rutas[6:]), b.repetidos())
 
     def test_un_archivo_danado_no_deja_restos(self):
         ruta = self.cbz("Otro título")

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Pide a Kavita que escanee las bibliotecas que hayan cambiado desde su último escaneo (--forzar: todas, siempre).
 
-Los mangas se escanean siempre con force=true: cada serie puede estar repartida en varias carpetas, una por fuente, y el escaneo
-normal se salta las que no han cambiado y borra de su índice esos capítulos, aunque sigan en el disco.
+Desde Kavita 0.9.2, a los mangas les basta con un escaneo normal, que solo lee los archivos que han cambiado. En los anteriores, el normal se
+salta las carpetas sin cambios y borra de su índice esos capítulos, aunque sigan en el disco: cada serie puede estar repartida en varias, una
+por fuente. Se sigue pidiendo con force=true, que lee la biblioteca entera, cuando con el normal no quedaría igual:
+  - Si el anterior no llegó a acabar, porque Kavita se paró: habría series sin portada.
+  - Si un capítulo pasa a estar en dos archivos, o deja de estarlo: puede conservar el título y la sinopsis del que ya no está.
+  - Mientras Komf ponga la sinopsis, los autores o los géneros, en inglés: solo así vuelven a ser los del archivo.
+Y una vez por semana, o si cambia la versión de Kavita, por lo que se haya podido escapar.
 
 Antes, lo recién bajado tiene que pasar por revisar-capitulos.py, y se unifican los títulos: cada fuente pone el suyo, y Kavita
 haría una serie con cada uno. Si algo de eso no se puede todavía, se deja para la siguiente pasada; con --forzar, no.
 
-El escaneo rehace las fichas con lo que traen los archivos, y les quita el estado, el año y las etiquetas que hubiera puesto Komf. Se
+El escaneo rehace con los archivos las fichas de lo que lee, y les quita el estado, el año y las etiquetas que hubiera puesto Komf. Se
 apuntan antes y, cuando acaba, se devuelven; la sinopsis, los autores y los géneros se quedan con los del archivo, que están en español.
 Las novelas no traen géneros, así que se les devuelven también. Bloquearlo en Kavita no sirve: Komf tampoco podría cambiar el estado
 cuando la obra termine. En cada pasada se mira además si ha habido otro escaneo, porque se puede pedir también desde Kavita.
@@ -20,7 +25,7 @@ import fcntl, importlib.util, json, os, socket, sys, time, urllib.error, urllib.
 APP = os.path.dirname(os.path.realpath(__file__))
 _s = importlib.util.spec_from_file_location("manga_add", os.path.join(APP, "manga-add.py"))
 b = importlib.util.module_from_spec(_s)
-_s.loader.exec_module(b)          # sin_revisar y unificar_antes_de_escanear
+_s.loader.exec_module(b)          # sin_revisar, unificar_antes_de_escanear y repetidos
 
 BASE = b.BASE
 BIBLIOTECA = os.environ.get("BIBLIOTECA", "/biblioteca")
@@ -31,6 +36,7 @@ MINIMO = 8 * 60   # segundos entre escaneos de mangas: si se pide uno con otro e
 ESPERA = 10 * 60  # cuánto se le espera: quien lanza este programa le da un cuarto de hora
 CATALOGOS = ("mangaupdates.com/", "anilist.co/", "myanimelist.net/")
 DE_KOMF = ("publicationStatus", "releaseYear", "tags")
+BASTA_EL_NORMAL = [0, 9, 2]     # desde qué Kavita
 # {biblioteca: {"series": de_komf, "escaneo": cuándo acabó el último que se ha visto, "pedido": si se ha pedido otro que aún no ha acabado}}
 APUNTADO = os.path.join(BASE, "lo-de-komf.json")
 
@@ -99,6 +105,26 @@ def komf_en_marcha():
         return True
     except OSError:               # sin el perfil «fichas» no existe ni ese nombre
         return False
+
+
+def komf_cambia_textos(numero):
+    """Si pone también la sinopsis, los autores o los géneros de esa biblioteca: lo dice su configuración."""
+    if not komf_en_marcha():
+        return False
+    with urllib.request.urlopen(KOMF + "/api/config", timeout=30) as r:
+        todos = json.load(r)["metadataProviders"]
+    catalogos = todos["libraryProviders"].get(str(int(numero))) or todos["defaultProviders"]
+    return any(c["enabled"] and any(c["seriesMetadata"][x] for x in ("summary", "authors", "genres")) for c in catalogos.values())
+
+
+def requisitos(numero, token):
+    """Lo que tiene que seguir como en el último escaneo de los mangas para que baste con uno normal, o None si no basta o no se sabe."""
+    try:
+        version = [int(x) for x in json.loads(pedir("/api/Server/server-info-slim", token, "GET"))["kavitaVersion"].split(".")]
+        if version >= BASTA_EL_NORMAL and not komf_cambia_textos(numero):
+            return [version, time.strftime("%G-%V"), b.repetidos()]
+    except Exception:
+        pass
 
 
 def series(token, *condiciones):
@@ -225,13 +251,13 @@ def main():
         for numero in apuntado:
             devolver(numero, token)
     trabajos = []
-    for carpeta, numero, siempre, minimo in (("mangas", os.environ.get("KAVITA_BIBLIOTECA_MANGA") or "1", True, MINIMO),
-                                             ("novelas", os.environ.get("KAVITA_BIBLIOTECA_NOVELAS") or "2", False, 0)):
+    for carpeta, numero, minimo in (("mangas", os.environ.get("KAVITA_BIBLIOTECA_MANGA") or "1", MINIMO),
+                                    ("novelas", os.environ.get("KAVITA_BIBLIOTECA_NOVELAS") or "2", 0)):
         marca = os.path.join(BASE, f".escaneo-{carpeta}")
         ruta = os.path.join(BIBLIOTECA, carpeta)
         if (forzar and os.path.isdir(ruta)) or pendiente(ruta, marca, minimo, time.time()):
             if carpeta != "mangas" or listos(forzar):
-                trabajos.append((carpeta, numero, siempre or forzar, marca))
+                trabajos.append((carpeta, numero, marca))
     if not trabajos:
         return 0
     ahora = time.time()           # después de unificar, que también cambia archivos
@@ -239,8 +265,11 @@ def main():
     if not token:
         return 1
     fallos, fin = 0, time.time() + ESPERA
-    for i, (carpeta, numero, force, marca) in enumerate(trabajos):
-        antes = ultimo_escaneo(numero, token)
+    for i, (carpeta, numero, marca) in enumerate(trabajos):
+        antes, force, estos = ultimo_escaneo(numero, token), forzar, None
+        if carpeta == "mangas":   # cada novela está en una sola carpeta
+            estos, ultimo = requisitos(numero, token), leer(marca)
+            force |= not estos or estos != ultimo.get("requisitos") or antes == ultimo.get("antes")     # no llegó a acabar
         try:
             if antes and (suyo := (leer(APUNTADO).get(numero) or {"series": {}})["series"] | de_komf(numero, token)):
                 guardar(APUNTADO, leer(APUNTADO) | {numero: {"series": suyo, "escaneo": antes, "pedido": True}})
@@ -249,10 +278,9 @@ def main():
         try:
             pedir(f"/api/Library/scan?libraryId={int(numero)}&force={str(force).lower()}", token)
             # La marca lleva la hora de antes de pedirlo, y solo se guarda si Kavita lo acepta
-            with open(marca, "w"):
-                pass
+            guardar(marca, {"requisitos": estos, "antes": antes})
             os.utime(marca, (ahora, ahora))
-            print(f"Escaneo de {carpeta} pedido a Kavita", flush=True)
+            print(f"Escaneo {'forzado ' * force}de {carpeta} pedido a Kavita", flush=True)
         except Exception as e:
             fallos = 1
             print(f"Kavita no ha aceptado el escaneo de {carpeta} (biblioteca {numero}): {e}", flush=True)
