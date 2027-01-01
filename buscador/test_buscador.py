@@ -3,7 +3,7 @@
 Las de «ContratoPorObra» y «ContratoConHondana» leen las páginas igual que la app (FinderPages, en MangaFinder.kt). Si fallan, la app tampoco
 las entendería.
 """
-import contextlib, fcntl, html, http.client, importlib.util, io, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
+import base64, contextlib, fcntl, hashlib, html, http.client, importlib.util, io, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -731,6 +731,7 @@ def fichas_con_catalogos():
     hay.media(30021, "DEATH NOTE", año=2003, etiquetas=[("Detective", 96)])
     if "--caidos" not in sys.argv:
         f.cat.pedir = hay.pedir
+    f.SIN_IMAGEN = hashlib.md5(b"no hay").hexdigest()
     sys.exit(f.main())
 
 
@@ -740,11 +741,14 @@ class FichasDeKomf(ConServicios):
     def setUp(self):
         super().setUp()
         self.series, self.pedidas, self.miradas, self.codigo = {}, [], [], 200
+        self.imagenes, self.buscadas, self.mientras, self.no_valen = {}, [], lambda: None, set()
         prueba = self
 
         class KavitaConSeries(Kavita):
             def do_GET(self):
-                n = int(re.search(r"/api/Series/metadata\?seriesId=(\d+)", self.path)[1])
+                if m := re.fullmatch(r"/api/Series/(\d+)", self.path):
+                    return self.enviar({"id": int(m[1]), "coverImageLocked": bool(prueba.series[int(m[1])]["portada"])})
+                n = int(re.fullmatch(r"/api/Series/metadata\?seriesId=(\d+)", self.path)[1])
                 prueba.miradas.append(n)
                 self.enviar(prueba.series[n]["ficha"])
 
@@ -754,14 +758,34 @@ class FichasDeKomf(ConServicios):
                     sin_etiquetas = json.loads(cuerpo)["statements"]
                     prueba.assertIn(sin_etiquetas, ([], [{"field": 6, "comparison": 16, "value": ""}]))
                     n, t = int(m[1]), int(m[2])
-                    return self.enviar([{"id": i, "name": f"Serie {i}", "libraryId": s["biblioteca"], "created": s["creada"], "coverImageLocked": s["portada"], "lastChapterAddedUtc": "ayer"}
+                    return self.enviar([{"id": i, "name": f"Serie {i}", "libraryId": s["biblioteca"], "created": s["creada"], "coverImageLocked": bool(s["portada"]), "lastChapterAddedUtc": s["capitulo"]}
                                         for i, s in sorted(prueba.series.items()) if not (sin_etiquetas and s["ficha"]["tags"])][(n - 1) * t:n * t])
                 if self.path == "/api/Series/metadata":
                     f = json.loads(cuerpo)["seriesMetadata"]
                     prueba.series[f["seriesId"]]["ficha"] = f
+                if self.path == "/api/Upload/series":
+                    p = json.loads(cuerpo)
+                    if p["id"] in prueba.no_valen:
+                        return self.send_error(400)
+                    prueba.assertTrue(p["lockCover"], "sin bloquear, el siguiente escaneo la quitaría")
+                    prueba.series[p["id"]]["portada"] = base64.b64decode(p["url"]).decode()
                 super().do_POST()
 
         class Komf(Kavita):
+            def do_GET(self):
+                url = urllib.parse.urlsplit(self.path)
+                prueba.assertEqual("/api/kavita/metadata/series-cover", url.path)
+                cual = dict(urllib.parse.parse_qsl(url.query))
+                prueba.buscadas.append((cual["libraryId"], cual["provider"], cual["providerSeriesId"]))
+                prueba.mientras()
+                imagen = prueba.imagenes.get(prueba.buscadas[-1][1:])
+                if imagen is None:
+                    return self.send_error(404)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(imagen)))
+                self.end_headers()
+                self.wfile.write(imagen)
+
             def do_POST(self):
                 prueba.pedidas.append(self.path)
                 if prueba.codigo != 200:
@@ -775,7 +799,7 @@ class FichasDeKomf(ConServicios):
             self.env[nombre] = f"http://127.0.0.1:{s.server_port}"
 
     def pon(self, *ids, biblioteca=1, portada=False, enlaces="", creada="2026-01-02T10:00:00", etiquetas=(), **mas):
-        self.series |= {i: dict(biblioteca=biblioteca, portada=portada, creada=creada, ficha={
+        self.series |= {i: dict(biblioteca=biblioteca, portada=portada, creada=creada, capitulo="ayer", ficha={
             "seriesId": i, "webLinks": enlaces, "tags": [{"id": 3, "title": t} for t in etiquetas], "publicationStatus": 0, "releaseYear": 2019, "summary": "Del archivo",
             "genres": [], "tagsLocked": False, "publicationStatusLocked": False, "releaseYearLocked": False, "genresLocked": False} | mas) for i in ids}
 
@@ -793,7 +817,7 @@ class FichasDeKomf(ConServicios):
 
     def test_pide_las_que_faltan_y_solo_esas(self):
         self.pon(1, portada=True, etiquetas=("Una",))
-        self.pon(2, enlaces="https://fuente.example/x,https://www.mangaupdates.com/series/abc", etiquetas=("Una",))
+        self.pon(2, enlaces="https://fuente.example/x,https://www.mangaupdates.com/series/abc", portada=True, etiquetas=("Una",))
         self.pon(3, enlaces="https://fuente.example/x")     # la dirección de la fuente, no de un catálogo
         self.pon(4, biblioteca=2)
         self.pon(5, biblioteca=7)
@@ -803,7 +827,9 @@ class FichasDeKomf(ConServicios):
         self.assertEqual("Fichas pedidas a Komf: Serie 3, Serie 4\n", self.r.stdout, self.r.stderr)
         self.series[3]["portada"] = True
         self.assertEqual([[], [4], [], [4], []], [self.pasada(horas=h) for h in (0, 1, 1, 24, 999)], "a la que no encuentra, tres veces en total")
-        self.assertEqual((0, 1), (self.miradas.count(1), self.miradas.count(2)), "las que ya la tienen no se vuelven a mirar")
+        self.assertEqual((0, 0), (self.miradas.count(1), self.miradas.count(2)), "las que ya la tienen no se miran")
+        self.series[4]["capitulo"] = "hoy"
+        self.assertEqual([[], [4]], [self.pasada(), self.pasada()], "con un capítulo nuevo se vuelve a empezar")
 
     def test_si_kavita_se_instala_de_cero_se_vuelven_a_pedir(self):
         self.pon(1)
@@ -924,12 +950,93 @@ class FichasDeKomf(ConServicios):
 
     def test_la_que_pierde_las_etiquetas_despues_se_vuelve_a_mirar(self):
         """Sin la portada, que le ha quitado el usuario, y con lo demás: no le faltaba nada."""
-        self.pon(1, **self.PERDIDA | dict(portada=False), etiquetas=("Una",))
+        self.pon(1, **self.PERDIDA, etiquetas=("Una",))
+        self.pasada()
+        self.series[1]["portada"] = False
         self.assertEqual([[], [], []], [self.pasada(), self.pasada(), self.pasada()])
         self.assertEqual([1], self.miradas)
         self.pon(1, **self.PERDIDA | dict(portada=False))
         self.assertEqual([[], []], [self.pasada(), self.pasada()])
         self.assertEqual(4, self.series[1]["ficha"]["publicationStatus"])
+
+
+    COMPLETADA = dict(enlaces="https://www.mangaupdates.com/series/hw02d5o,https://anilist.co/manga/30021", etiquetas=("Una",))
+
+    def portadas(self):
+        return [s["portada"] for s in self.series.values()]
+
+    def test_pone_la_portada_de_komf_a_las_que_no_tienen(self):
+        self.imagenes = {("MANGA_UPDATES", str(int("hw02d5o", 36))): b"de MangaUpdates", ("ANILIST", "30021"): b"de AniList"}
+        self.pon(1, **self.COMPLETADA)
+        self.pon(2, **self.COMPLETADA, portada="del usuario")
+        self.pon(3, biblioteca=2, enlaces="https://anilist.co/manga/30021", etiquetas=("Una",))
+        self.pon(4, enlaces="https://fuente.example/x")
+        self.assertEqual([], self.pasada(), "la tienen ya: no hay que esperar a la próxima")
+        self.assertEqual(["de MangaUpdates", "del usuario", "de AniList", False], self.portadas(), self.r.stdout + self.r.stderr)
+        self.assertEqual([("1", "MANGA_UPDATES", str(int("hw02d5o", 36))), ("2", "ANILIST", "30021")], self.buscadas)
+        self.assertEqual("Portadas de Komf puestas: Serie 1, Serie 3\n", self.r.stdout)
+        self.series[1]["portada"] = "otra del usuario"
+        self.assertEqual([4], self.pasada("--forzar"))
+        self.assertEqual(["otra del usuario", "del usuario", "de AniList", False], self.portadas())
+        self.assertEqual(2, len(self.buscadas))
+
+    def test_si_se_le_quita_la_portada_no_se_pone_otra(self):
+        self.imagenes = {("ANILIST", "30021"): b"de AniList"}
+        self.pon(1, **self.PERDIDA | dict(portada=False), etiquetas=("Una",))
+        self.pon(2, **self.PERDIDA | dict(portada="del usuario"), etiquetas=("Una",))
+        self.pasada()
+        self.assertEqual(["de AniList", "del usuario"], self.portadas())
+        for s in self.series.values():
+            s["portada"] = False
+        self.pasada(), self.pasada(horas=999), self.pasada("--forzar")
+        for s in self.series.values():
+            s["capitulo"] = "hoy"
+        self.pasada()
+        for s in self.series.values():                                          # un escaneo a medias les ha quitado las etiquetas
+            s["ficha"]["tags"] = []
+        self.pasada(), self.pasada()
+        self.assertEqual([4, 4], [s["ficha"]["publicationStatus"] for s in self.series.values()])
+        self.pasada()
+        self.assertEqual([False, False], self.portadas())
+
+    def test_si_un_catalogo_no_tiene_portada_vale_la_del_siguiente(self):
+        self.pon(1, **self.COMPLETADA)
+        cuantas = []
+        for horas in (0, 0, 1, 24, 999):
+            self.buscadas.clear(), self.pasada(horas=horas)
+            cuantas.append(len(self.buscadas))
+        self.assertEqual(([2, 0, 2, 2, 0], ""), (cuantas, self.r.stdout), "si no la hay en ninguno, tres veces en total")
+        self.imagenes = {("ANILIST", "30021"): b"no hay"}
+        self.series[1]["capitulo"] = "hoy"
+        self.pasada()
+        self.assertEqual((2, [False]), (len(self.buscadas), self.portadas()), "con un capítulo nuevo se vuelve a probar, pero esa no es una portada")
+        self.imagenes = {("ANILIST", "30021"): b"de AniList", ("MANGA_UPDATES", str(int("hw02d5o", 36))): b""}
+        self.pasada(horas=1)
+        self.assertEqual(["de AniList"], self.portadas())
+
+    def test_si_el_usuario_pone_una_mientras_se_busca_vale_la_suya(self):
+        self.imagenes = {("ANILIST", "30021"): b"de AniList"}
+        self.pon(1, **self.COMPLETADA)
+        self.mientras = lambda: self.series[1].update(portada="del usuario")
+        self.pasada()
+        self.assertEqual((["del usuario"], ""), (self.portadas(), self.r.stdout))
+
+    def test_una_portada_que_kavita_no_acepta_no_deja_sin_la_suya_a_las_demas(self):
+        self.imagenes = {("ANILIST", "30021"): b"de AniList"}
+        self.pon(*range(1, 6), **self.COMPLETADA)
+        self.no_valen = {1, 2, 3, 4}
+        self.pasada()
+        self.assertEqual([False] * 4 + ["de AniList"], self.portadas())
+        self.assertIn("Kavita no ha aceptado la portada de Serie 4", self.r.stdout)
+        self.assertEqual("", self.pasada() or self.r.stdout, "se vuelve a probar a la hora")
+
+    def test_si_la_ha_completado_pero_sin_etiquetas_tambien_lleva_portada(self):
+        self.imagenes = {("ANILIST", "30021"): b"de AniList"}
+        self.pon(1, enlaces="https://anilist.co/manga/30021")
+        self.pasada()
+        self.assertEqual([False], self.portadas(), "puede que se esté escaneando")
+        self.pasada()
+        self.assertEqual((["de AniList"], 4), (self.portadas(), self.series[1]["ficha"]["publicationStatus"]))
 
 
 class Tareas(ConServicios):

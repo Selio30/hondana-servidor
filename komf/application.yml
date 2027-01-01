@@ -1,6 +1,6 @@
-# Completa las fichas de Kavita con el estado, el año, las etiquetas y la portada. La dirección y la clave de Kavita van en docker-compose.yml y .env.
+# Completa las fichas de Kavita con el estado, el año y las etiquetas. La dirección y la clave de Kavita van en docker-compose.yml y .env.
 # Cada vez que llega un capítulo, Komf lo pone todo otra vez encima de lo que haya. Por eso no toca la sinopsis, los autores ni los géneros, que los trae
-# el archivo en español.
+# el archivo en español, ni la portada: la pone kavita-fichas.py, y solo si no has puesto otra.
 kavita:
   eventListener:
     enabled: true
@@ -8,7 +8,7 @@ kavita:
     default:
       aggregate: true
       mergeTags: true
-      seriesCovers: true
+      seriesCovers: false
       postProcessing:
         seriesTitle: true
         seriesTitleLanguage: "ja-ro"
@@ -21,7 +21,7 @@ kavita:
         aggregate: true
         mergeTags: true
         mergeGenres: true
-        seriesCovers: true
+        seriesCovers: false
         postProcessing:
           languageValue: "es"
 database:
