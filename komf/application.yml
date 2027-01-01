@@ -42,15 +42,17 @@ metadataProviders:
         authors: false
         genres: false
   libraryProviders:
-    "2":              # también la de novelas. Sus archivos no traen géneros: se quedan los de Komf
+    "2":              # también la de novelas. Sin mediaType sale el manga que se llama igual. Sus archivos no traen géneros: se quedan los de Komf
       mangaUpdates:
         enabled: true
+        mediaType: "NOVEL"
         seriesMetadata:
           summary: false
           authors: false
       aniList:
         priority: 20
         enabled: true
+        mediaType: "NOVEL"
         seriesMetadata:
           summary: false
           authors: false
