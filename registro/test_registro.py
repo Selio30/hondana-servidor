@@ -1,5 +1,5 @@
 """python3 -m unittest"""
-import http.client, json, os, re, sys, tempfile, threading, time, unittest, urllib.parse
+import http.client, itertools, json, os, re, sys, tempfile, threading, time, unittest, urllib.parse
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -59,6 +59,49 @@ class Registrar(Base):
         self.r.recibir([serie([cap(1), cap(2, tomo=1.0)])])
         self.assertEqual(self.r.recibir([serie([cap(1, clave="nuevo"), cap(2, clave="otro", tomo=1.0)], T0 + 1)]), 0)
 
+    def test_si_la_fuente_corrige_la_numeracion_son_los_mismos(self):
+        leidos = {n: cap(n, clave=str(40 + n), en=T0 + n) for n in (1, 2, 3)}
+        self.r.recibir([serie(list(leidos.values()))])
+        ahora = [leidos[n] | {"number": n - 1.0, "title": f"Capítulo {n - 1}"} for n in leidos]
+        self.assertEqual(self.r.recibir([serie(ahora, T0 + 9)]), 0)
+        self.r.recibir([serie(ahora + [cap(3, clave="44", en=T0 + DIA)], T0 + DIA)])
+        self.assertEqual(self.avances()[1:], [("leido", "Capítulo 3")])
+
+    def test_dos_que_se_llaman_igual_son_dos(self):
+        """En otra biblioteca, o de otra fuente, y aunque no se sepa cuándo se leyó ninguna."""
+        una = serie([cap(1), cap(2)], title="Berserk", key="kavita/1/5", status="READING")
+        for otra in (una | {"chapters": [cap(n, clave=f"x{n}") for n in (1, 2, 3)]}, una | {"chapters": [], "status": "PLAN_TO_READ"}, una | {"changedAt": T0 - 9}):
+            with self.subTest(otra):
+                self.r.db.executescript("DELETE FROM avance; DELETE FROM capitulo; DELETE FROM serie;")
+                self.r.recibir([una, otra | {"key": "kavita/3/9"}])
+                self.r.recibir([una | {"changedAt": T0 + 5}])
+                self.assertEqual([(s["clave"], s["leidos"]) for s in self.r.consulta("SELECT * FROM serie ORDER BY clave")], [("kavita/1/5", 2), ("kavita/3/9", sum(c["read"] for c in otra["chapters"]))])
+
+    def test_corregirle_el_titulo_no_la_hace_otra(self):
+        """Ni a la vez que se desmarca algo, se sigue leyendo o se cambian sus archivos."""
+        self.r.recibir([serie([cap(1), cap(2, en=T0 + 1), cap(3, leido=False, pagina=4, en=T0 + 2)])])
+        self.r.recibir([serie([cap(1, clave="otra"), cap(3, en=T0 + 9)], T0 + 9, title="¡Makotadas!")])
+        self.assertEqual([s["titulo"] for s in self.r.consulta("SELECT * FROM serie")], ["¡Makotadas!"])
+        self.assertEqual(self.avances()[1:], [("leido", "Capítulo 3"), ("desmarcado", "Capítulo 2")])
+
+    def test_ni_ponerle_el_de_otra(self):
+        otras = [{"key": "suwayomi/1", "source": "Suwayomi"}, {"key": "kavita/2/1", "kind": "LIGHT_NOVEL"}, {"key": "kavita/3/9"}]
+        for otra in otras:
+            with self.subTest(otra):
+                self.r.db.executescript("DELETE FROM avance; DELETE FROM capitulo; DELETE FROM serie;")
+                self.r.recibir([serie([cap(1), cap(2, en=T0 - 5)]), serie([cap(7)], title="Berserk") | otra])
+                # En la misma fuente tiene que seguir llegando todo lo que se había leído. En otra, da igual.
+                caps = [cap(1), cap(2, en=T0 - 5), cap(3)] if otra == otras[2] else [cap(3)]
+                self.r.recibir([serie(caps, T0 + 9, title="Berserk")])
+                self.assertEqual({s["clave"]: s["leidos"] for s in self.r.consulta("SELECT * FROM serie")}, {"kavita/1/5": len(caps), otra["key"]: 1})
+
+    def test_sustituir_un_archivo_no_cambia_nada_mas(self):
+        una, otra = serie([cap(1, en=T0 + 1), cap(2, en=T0 + 2)]), serie([cap(1, en=T0 + 3)], key="kavita/1/6", title="Azul")
+        self.r.recibir([una, otra])
+        self.assertEqual(self.r.recibir([una | {"chapters": [cap(1, clave="c9", en=T0 + 1), cap(2, en=T0 + 2)], "changedAt": T0 + 9}]), 0)
+        self.r.recibir([otra | {"title": "Azul marino", "changedAt": T0 + 9}])
+        self.assertEqual([s["titulo"] for s in self.r.consulta("SELECT * FROM serie ORDER BY clave")], ["Makotadas", "Azul marino"])
+
     def test_o_entran_todas_o_ninguna(self):
         with self.assertRaises(R.Mal):
             self.r.recibir([serie([cap(1)]), serie([cap(1)]) | {"key": "x", "score": "8"}])
@@ -67,6 +110,140 @@ class Registrar(Base):
     def test_el_csv_no_lleva_formulas(self):
         self.r.recibir([serie([]) | {"title": "=1+1"}])
         self.assertIn("'=1+1", R.csv_avances(self.r))
+
+
+class KavitaDeCero(Base):
+    """Reparte otra vez los números de las series y de los capítulos, y el de una puede ser ahora el de otra."""
+
+    def obra(self, numero, titulo, caps, cuando=T0, primera=1, **mas):
+        """[caps]: {número: cómo está}. [primera]: el número que le da Kavita a su capítulo 1; a los demás, los siguientes."""
+        return serie([cap(n, clave=f"{numero}/{primera + n - 1}", **c) for n, c in caps.items()], cuando, key=f"kavita/1/{numero}", title=titulo) | mas
+
+    def titulos(self):
+        return {s["clave"]: s["titulo"] for s in self.r.consulta("SELECT * FROM serie ORDER BY clave")}
+
+    def historial(self, clave):
+        """[(tipo, detalle, el número del capítulo al que señala)]"""
+        return [(a["tipo"], a["detalle"], a["numero"]) for a in self.r.consulta(R.AVANCES + " WHERE a.serie=? ORDER BY a.cuando, a.id", clave)]
+
+    def test_cada_obra_sigue_con_lo_suyo(self):
+        """Lo que pasó de verdad: cambian de número, y en el de «Yotsuba to!» entra otra que aún no se había leído."""
+        yotsuba = {1: dict(en=T0 + 1), 2: dict(leido=False, pagina=5, en=T0 + 2)}
+        self.r.recibir([self.obra(2, "Yotsuba to!", {1: yotsuba[1]}, primera=15)])
+        self.r.recibir([self.obra(2, "Yotsuba to!", yotsuba, T0 + 2, primera=15), self.obra(3, "Shingeki no Kyojin", {1: {}}, T0 + 2, primera=19)])
+        antes = self.historial("kavita/1/2")
+        self.assertEqual(self.r.recibir([self.obra(3, "Shingeki no Kyojin", {1: {}}, T0 + DIA, primera=20), self.obra(1, "Yotsuba to!", yotsuba, T0 + DIA, primera=13)]), 0, "no se ha leído nada nuevo")
+        self.assertEqual(self.r.recibir([self.obra(2, "Before the fall", {3: dict(en=T0 + DIA + 5)}, T0 + DIA + 5, primera=17)]), 1)
+        self.assertEqual(self.titulos(), {"kavita/1/1": "Yotsuba to!", "kavita/1/2": "Before the fall", "kavita/1/3": "Shingeki no Kyojin"})
+        self.assertEqual(self.historial("kavita/1/1"), antes)
+
+    def test_aunque_se_cambien_el_numero_entre_ellas(self):
+        obras = {"Azul": {1: dict(en=T0 + 1)}, "Blanco": {}, "Cian": {1: {}, 2: {}}, "Dorado": {4: dict(leido=False, pagina=3)}}
+        for nuevos in list(itertools.permutations(range(1, 5)))[1:]:       # menos la primera, en la que cada una conserva el suyo
+            for orden in (1, -1):
+                with self.subTest(nuevos=nuevos, orden=orden):
+                    self.r.db.executescript("DELETE FROM avance; DELETE FROM capitulo; DELETE FROM serie; DELETE FROM reparto;")
+                    self.r.recibir([self.obra(n, t, c, primera=10 * n) for n, (t, c) in enumerate(obras.items(), 1)])
+                    lote = [self.obra(n, t, c, T0 + 9, primera=10 * n + 1) for n, (t, c) in zip(nuevos, obras.items())][::orden]
+                    self.assertEqual(self.r.recibir(lote), 0)
+                    self.assertEqual(self.titulos(), {f"kavita/1/{n}": t for n, t in sorted(zip(nuevos, obras))})
+                    self.assertEqual([len(self.historial(c)) for c in self.titulos()], [1] * 4)
+
+    def test_la_que_ya_no_esta_se_conserva_sin_numero(self):
+        self.r.recibir([self.obra(1, "Azul", {1: dict(en=T0 + 1), 2: {}}), self.obra(2, "Blanco", {1: dict(en=T0 + 2)}), self.obra(3, "Cian", {}, status="PLAN_TO_READ")])
+        self.r.recibir([self.obra(1, "Blanco", {1: dict(en=T0 + 2)}, T0 + DIA, primera=30)])
+        self.r.recibir([self.obra(3, "Dorado", {1: dict(en=T0 + DIA)}, T0 + DIA)])
+        self.assertEqual(self.titulos(), {"kavita/1/1": "Blanco", "kavita/1/3": "Dorado", "~kavita/1/1": "Azul", "~kavita/1/3": "Cian"})
+        for n in (1, 3):
+            with open(os.path.join(self.carpeta.name, f"series{n}.webp"), "wb") as f:
+                f.write(b"RIFF0000WEBPx")
+        p = R.Portadas(self.carpeta.name)
+        self.assertEqual([bool(p.ruta(c)) for c in self.titulos()], [True, True, False, False], "la portada de ese número es la de otra")
+        self.assertIn("Azul", R.vista_series(self.r, p))
+        self.assertIn("Entró en el registro con 2 de 31", R.vista_serie(self.r, p, "~kavita/1/1"))
+        # Vuelven a estar en Kavita
+        self.r.recibir([self.obra(8, "Azul", {1: dict(en=T0 + 1), 2: {}, 3: dict(en=T0 + 2 * DIA)}, T0 + 2 * DIA, primera=40), self.obra(9, "Cian", {1: dict(en=T0 + 2 * DIA)}, T0 + 2 * DIA)])
+        self.assertEqual(self.titulos(), {"kavita/1/1": "Blanco", "kavita/1/3": "Dorado", "kavita/1/8": "Azul", "kavita/1/9": "Cian"})
+        self.assertEqual(self.historial("kavita/1/8"), [("alta", "2 de 31 capítulos ya leídos", None), ("leido", "Capítulo 3", 3)])
+
+    def test_los_capitulos_tambien_cambian_de_clave(self):
+        """Ahora cada uno tiene la que tenía el siguiente: el historial tiene que seguir hablando de los mismos."""
+        leidos = {n: dict(en=T0 + n) for n in (1, 2, 3)}
+        self.r.recibir([self.obra(5, "Azul", {}, primera=19)])
+        self.r.recibir([self.obra(5, "Azul", leidos | {4: dict(en=T0 + 4)}, T0 + 5, primera=19)])
+        self.r.recibir([self.obra(5, "Azul", leidos, T0 + 6, primera=19)])
+        self.assertEqual(self.r.recibir([self.obra(5, "Azul", leidos, T0 + 9, primera=20)]), 0)
+        apuntes = [("alta", "Sin nada leído", None)] + [("leido", f"Capítulo {n}", n) for n in (1, 2, 3)] + [("leido", "Capítulo 4", None), ("desmarcado", "Capítulo 4", None)]
+        self.assertEqual(self.historial("kavita/1/5"), apuntes)
+        # Otra vez de cero, y a la vez se desmarca el 1
+        self.r.recibir([self.obra(5, "Azul", {n: leidos[n] for n in (2, 3)}, T0 + 12, primera=21)])
+        self.assertEqual(self.historial("kavita/1/5"), [(t, d, None if d == "Capítulo 1" else n) for t, d, n in apuntes] + [("desmarcado", "Capítulo 1", None)])
+
+    def test_basta_con_que_se_note_en_una_del_envio(self):
+        """«Blanco» pasa a un número libre y no se sabe cuándo se leyó: sola, no se sabría si es otra que se llama igual."""
+        self.r.recibir([self.obra(1, "Azul", {1: dict(en=T0 + 1)}), self.obra(2, "Blanco", {1: {}}), self.obra(3, "Cian", {1: dict(en=T0 + 3)})])
+        self.r.recibir([self.obra(7, "Blanco", {1: {}}, T0 + DIA, primera=50), self.obra(1, "Cian", {1: dict(en=T0 + 3)}, T0 + DIA, primera=60)])
+        self.assertEqual(self.titulos(), {"kavita/1/1": "Cian", "kavita/1/7": "Blanco", "~kavita/1/1": "Azul"})
+        # Y solo en esa fuente
+        self.r.recibir([self.obra(1, "Azul", {}, T0 + DIA) | {"key": "suwayomi/4", "source": "Suwayomi"}])
+        self.r.recibir([self.obra(1, "Azul, otra vez", {}, T0 + DIA + 1) | {"key": "suwayomi/4", "source": "Suwayomi"}])
+        self.assertEqual(self.titulos()["suwayomi/4"], "Azul, otra vez")
+
+    def test_las_que_se_llaman_igual(self):
+        """Mandan las horas de lectura y, si no las hay, la biblioteca."""
+        uno, tres = {1: dict(en=T0 + 1)}, {1: dict(en=T0 + 3)}
+        for fechas in (True, False):
+            with self.subTest(fechas=fechas):
+                self.r.db.executescript("DELETE FROM avance; DELETE FROM capitulo; DELETE FROM serie; DELETE FROM reparto;")
+                a, b = (uno, tres) if fechas else ({1: {}}, {1: {}})
+                self.r.recibir([self.obra(1, "Berserk", a, score=1), self.obra(2, "Berserk", b, score=3) | {"key": "kavita/3/2"}, self.obra(5, "Azul", {1: dict(en=T0 + 5)})])
+                self.r.recibir([self.obra(5, "Berserk", a, T0 + DIA, primera=90, score=1), self.obra(1, "Azul", {1: dict(en=T0 + 5)}, T0 + DIA, primera=80), self.obra(2, "Berserk", b, T0 + DIA, primera=70, score=3) | {"key": "kavita/3/8"}])
+                self.assertEqual({s["clave"]: (s["titulo"], s["nota"]) for s in self.r.consulta("SELECT * FROM serie")}, {"kavita/1/1": ("Azul", 0), "kavita/1/5": ("Berserk", 1), "kavita/3/8": ("Berserk", 3)})
+                self.assertEqual({a["tipo"] for a in self.r.consulta("SELECT * FROM avance")}, {"alta"})
+
+    def test_en_la_primera_serie_coinciden_hasta_las_claves(self):
+        """Los capítulos de la número 1 son el 1, el 2…: que lleguen esas claves no quiere decir que sea la de antes."""
+        for azul, blanco in (({}, dict(en=T0 + 2)), (dict(en=T0 + 1), {})):
+            with self.subTest(azul=azul):
+                self.r.db.executescript("DELETE FROM avance; DELETE FROM capitulo; DELETE FROM serie; DELETE FROM reparto;")
+                self.r.recibir([self.obra(1, "Azul", {1: azul}), self.obra(2, "Blanco", {1: blanco}, primera=9)])
+                self.r.recibir([self.obra(1, "Blanco", {1: blanco}, T0 + DIA)])
+                self.assertEqual(self.titulos(), {"kavita/1/1": "Blanco", "~kavita/1/1": "Azul"})
+
+    def test_cada_movil_sabe_cuando_leyo_lo_suyo(self):
+        """Lo leído en el otro le llega sin hora. La de cada cosa queda en el historial."""
+        self.r.recibir([self.obra(1, "Azul", {})])
+        self.r.recibir([self.obra(1, "Azul", {1: dict(en=T0 + 1)}, T0 + 1)])
+        self.r.recibir([self.obra(1, "Azul", {1: {}, 2: dict(en=T0 + 2)}, T0 + 2)])
+        self.assertEqual(self.r.recibir([self.obra(4, "Azul", {1: dict(en=T0 + 1), 2: {}}, T0 + DIA, primera=30)]), 0)
+        self.assertEqual(self.historial("kavita/1/4"), [("alta", "Sin nada leído", None), ("leido", "Capítulo 1", 1), ("leido", "Capítulo 2", 2)])
+        # Lo que envió el otro antes de saberlo, y llega ahora
+        self.assertEqual(self.r.recibir([self.obra(1, "Azul", {1: {}, 2: dict(en=T0 + 2)}, T0 + 3)]), 0)
+        self.assertEqual(self.titulos(), {"kavita/1/4": "Azul"})
+        self.r.recibir([self.obra(1, "Blanco", {1: {}}, T0 + 2 * DIA, primera=50)])
+        self.assertEqual(self.r.recibir([self.obra(1, "Azul", {1: {}, 2: dict(en=T0 + 2), 3: {}}, T0 + DIA + 5)]), 0)
+        self.r.recibir([self.obra(4, "Azul marino", {1: dict(en=T0 + 1), 2: {}}, T0 + 3 * DIA, primera=30)])
+        self.assertEqual(self.titulos(), {"kavita/1/1": "Blanco", "kavita/1/4": "Azul marino"})
+
+    def test_un_movil_que_aun_no_lo_sabe_no_mezcla_nada(self):
+        azul, blanco = {1: dict(en=T0 + 1)}, {1: dict(en=T0 + 2)}
+        self.r.recibir([self.obra(1, "Azul", azul), self.obra(2, "Blanco", blanco)])
+        self.r.recibir([self.obra(1, "Blanco", blanco, T0 + DIA, primera=10), self.obra(2, "Azul", azul, T0 + DIA, primera=20)])
+        self.assertEqual(self.r.recibir([self.obra(1, "Azul", azul, T0 + 5)]), 0, "llega tarde")
+        self.assertEqual(self.titulos(), {"kavita/1/1": "Blanco", "kavita/1/2": "Azul"})
+        for dia, lo_sabe in ((2, False), (3, True), (4, False), (5, True)):
+            azul[dia] = dict(en=T0 + dia * DIA)
+            self.assertEqual(self.r.recibir([self.obra(1 + lo_sabe, "Azul", azul, T0 + dia * DIA, primera=10 + 10 * lo_sabe)]), 1)
+        self.r.recibir([self.obra(1, "Blanco", blanco, T0 + 6 * DIA, primera=10)])
+        self.assertEqual(self.titulos(), {"kavita/1/1": "Blanco", "kavita/1/2": "Azul"})
+        self.assertEqual([len(self.historial(c)) for c in self.titulos()], [1, 5])
+
+    def test_los_especiales_y_las_claves_repetidas(self):
+        """Los especiales no tienen número, y hay fuentes que dan dos veces el mismo capítulo."""
+        especiales = lambda a, b: [cap(-100000, clave=a, tomo=100000.0) | {"title": "Navidad"}, cap(-100000, leido=False, pagina=3, clave=b, tomo=100000.0) | {"title": "Verano"}]
+        self.r.recibir([self.obra(1, "Azul", {1: dict(en=T0 + 1)}), self.obra(2, "Blanco", {}) | {"chapters": especiales("2/5", "2/6") + [cap(7, clave="2/7"), cap(7, clave="2/8")]}])
+        self.assertEqual(self.r.recibir([self.obra(2, "Azul", {1: dict(en=T0 + 1)}, T0 + 9, primera=30), self.obra(1, "Blanco", {}, T0 + 9) | {"chapters": especiales("1/6", "1/5")[::-1] + [cap(7, clave="1/8") | {"title": "Capítulo 7: El final"}] * 2}]), 0)
+        self.assertEqual({c["clave"]: c["titulo"] for c in self.r.consulta("SELECT * FROM capitulo WHERE serie='kavita/1/1'")}, {"1/5": "Verano", "1/6": "Navidad", "1/8": "Capítulo 7: El final"})
 
 
 class Servicio(Base):

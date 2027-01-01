@@ -4,6 +4,9 @@
 La app envía cómo está cada serie que cambia (POST /api/series). Aquí se compara con lo que había y se apunta cada avance. Nada se borra:
 si una serie se quita de la app, su registro se queda.
 
+A cada serie se la conoce por el número que le da su servidor. Si Kavita se instala de cero, los reparte otra vez. En cuanto se nota, a las de antes se las
+reconoce por el título, y siguen con su historial aunque su número sea ahora el de otra.
+
   registro.py                    arranca el servicio
   registro.py --crear-clave F    crea en F la clave con la que entran la app y el navegador
 
@@ -32,6 +35,7 @@ CREATE TABLE IF NOT EXISTS capitulo(
   leido INTEGER NOT NULL, pagina INTEGER NOT NULL, paginas INTEGER, leido_en INTEGER, PRIMARY KEY(serie, clave)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS avance(
   id INTEGER PRIMARY KEY, serie TEXT NOT NULL REFERENCES serie(clave), cuando INTEGER NOT NULL, tipo TEXT NOT NULL, capitulo TEXT, detalle TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reparto(fuente TEXT PRIMARY KEY, cuando INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS avance_serie ON avance(serie, cuando);
 CREATE INDEX IF NOT EXISTS avance_cuando ON avance(cuando);
 """
@@ -54,6 +58,10 @@ def numero(n):
     return f"{n:g}"
 
 
+def igual(a, b):
+    return a["titulo"].strip().casefold() == b["titulo"].strip().casefold()
+
+
 class Registro:
     def __init__(self, ruta):
         self.cerrojo = threading.Lock()
@@ -62,6 +70,7 @@ class Registro:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(ESQUEMA)
+        self.ultimo = self.db.execute("SELECT COALESCE(MAX(recibida), 0) FROM serie").fetchone()[0]
 
     def consulta(self, sql, *datos):
         with self.cerrojo:
@@ -76,31 +85,48 @@ class Registro:
 
     def recibir(self, series, ahora=None):
         """Guarda las series y devuelve cuántos avances se han apuntado. O entran todas o ninguna."""
-        ahora = ahora or int(time.time() * 1000)
+        leidas = [self._leer(s) for s in series]
         with self.cerrojo:
+            ahora = self.ultimo = max(ahora or int(time.time() * 1000), self.ultimo + 1)     # siempre después del envío anterior
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                n = sum(self._serie(s, ahora) for s in series)
+                # Se mira en todas antes de guardar ninguna: no en cualquiera se nota.
+                for fuente in {fila["fuente"] for clave, fila, caps in leidas if self._otro_reparto(clave, fila, caps)}:
+                    self.db.execute("INSERT OR REPLACE INTO reparto VALUES(?,?)", (fuente, ahora))
+                n = sum(self._guardar(*s, ahora) for s in leidas)
                 self.db.execute("COMMIT")
                 return n
             except BaseException:
                 self.db.execute("ROLLBACK")
                 raise
 
-    def _serie(self, s, ahora):
+    @staticmethod
+    def _leer(s):
+        """(clave, serie, capítulos) de lo que envía la app."""
         texto, entero = (str,), (int,)
-        clave, cambiada = campo(s, "key", texto), campo(s, "changedAt", entero)
+        clave = campo(s, "key", texto)
         caps = [(campo(c, "key", texto), campo(c, "title", texto), campo(c, "number", (int, float)), campo(c, "volume", (int, float), True),
                  int(campo(c, "read", (bool,))), campo(c, "page", entero), campo(c, "pages", entero, True), campo(c, "readAt", entero, True))
                 for c in campo(s, "chapters", (list,))]
         fila = dict(titulo=campo(s, "title", texto), tipo=campo(s, "kind", texto), fuente=campo(s, "source", texto), publicacion=campo(s, "publication", texto),
                     adulta=int(campo(s, "adult", (bool,))), estado=campo(s, "status", texto, True), nota=campo(s, "score", entero),
                     empezada=campo(s, "startedOn", texto, True), terminada=campo(s, "finishedOn", texto, True), total=campo(s, "total", entero),
-                    leidos=sum(c[4] for c in caps), enlaces=json.dumps(campo(s, "links", (dict,)), sort_keys=True), cambiada=cambiada, recibida=ahora)
-        antes = self.db.execute("SELECT * FROM serie WHERE clave=?", (clave,)).fetchone()
-        if antes and antes["cambiada"] > cambiada:
+                    leidos=sum(c[4] for c in caps), enlaces=json.dumps(campo(s, "links", (dict,)), sort_keys=True), cambiada=campo(s, "changedAt", entero))
+        return clave, fila, caps
+
+    def _guardar(self, clave, fila, caps, ahora):
+        esta, cambiada = self._de_clave(clave), fila["cambiada"]
+        antes = self._reconocer(esta, clave, fila, caps)
+        if any(s and s["cambiada"] > cambiada for s in (esta, antes)):
             return 0        # ha llegado tarde: ya se tiene algo más nuevo
-        nombres = list(fila)
+        otra_clave = antes is None or antes["clave"] != clave
+        if otra_clave and esta:
+            self._mover(clave, None)
+        if otra_clave and antes:
+            self._mover(antes["clave"], clave)
+        if antes and (otra_clave or self._caducada(antes)):
+            self._renumerar(clave, caps)
+        fila, nombres = fila | {"recibida": ahora}, [*fila, "recibida"]
         self.db.execute(f"INSERT INTO serie(clave,{','.join(nombres)}) VALUES(?{',?' * len(nombres)}) ON CONFLICT(clave) DO UPDATE SET "
                         + ",".join(f"{n}=excluded.{n}" for n in nombres), (clave, *fila.values()))
         previos = {c["clave"]: c for c in self.db.execute("SELECT * FROM capitulo WHERE serie=?", (clave,))}
@@ -113,6 +139,82 @@ class Registro:
                 self.db.execute("DELETE FROM avance WHERE serie=? AND tipo='pagina' AND capitulo=? AND cuando>=?", (clave, cap, dia))
             self.db.execute("INSERT INTO avance(serie,cuando,tipo,capitulo,detalle) VALUES(?,?,?,?,?)", (clave, cuando, tipo, cap, detalle))
         return len(avances)
+
+    def _de_clave(self, clave):
+        return self.db.execute("SELECT * FROM serie WHERE clave=?", (clave,)).fetchone()
+
+    def _capitulos(self, clave):
+        return self.db.execute("SELECT * FROM capitulo WHERE serie=?", (clave,)).fetchall()
+
+    def _tocayas(self, clave, fila):
+        """Las demás de esa fuente que se llaman igual."""
+        return [s for s in self.db.execute("SELECT * FROM serie WHERE fuente=? AND tipo=? AND clave<>?", (fila["fuente"], fila["tipo"], clave)).fetchall() if igual(s, fila)]
+
+    def _leida_a(self, clave, horas):
+        """Si se leyó algo de ella a una de esas [horas]. Van al milisegundo: no coinciden en dos series."""
+        suyas = self.db.execute("SELECT leido_en FROM capitulo WHERE serie=? UNION SELECT cuando FROM avance WHERE serie=? AND tipo='leido'", (clave, clave))
+        return any(h in horas for h, in suyas)
+
+    def _caducada(self, s):
+        """Si su número es de antes de que se repartieran otra vez, y ahora puede ser el de otra."""
+        r = self.db.execute("SELECT cuando FROM reparto WHERE fuente=?", (s["fuente"],)).fetchone()
+        return r is not None and s["recibida"] < r["cuando"]
+
+    def _otro_reparto(self, clave, fila, caps):
+        """Si en esta serie se nota que su servidor ha repartido otra vez los números. Un servidor no le da nunca a nadie el que ha sido de otro."""
+        esta, horas = self._de_clave(clave), {c[7]: c[0] for c in caps if c[7]}
+        if not esta or esta["cambiada"] > fila["cambiada"]:
+            return False
+        suyos = self._capitulos(clave)
+        if igual(esta, fila):
+            # Lo que se leyó a una hora tiene ahora la clave de lo que se leyó a otra, y eso también ha llegado, con la suya.
+            tenia, hora = {p["leido_en"]: p["clave"] for p in suyos if p["leido_en"]}, {p["clave"]: p["leido_en"] for p in suyos}
+            return any(tenia.get(h, k) != k and hora.get(k) in horas for h, k in horas.items())
+        # El número era de otra, y ella tenía el suyo. O es la otra, que ahora se llama así: entonces llega todo lo que se había leído de ella.
+        tocayas, llegan = [s for s in self._tocayas(clave, fila) if s["cambiada"] <= fila["cambiada"]], {(c[0], c[3], c[2]) for c in caps}
+        es_la_otra = suyos and all((p["clave"], p["tomo"], p["numero"]) in llegan for p in suyos) and (self._leida_a(clave, horas) or not any(p["leido_en"] for p in suyos))
+        return bool(tocayas and not es_la_otra)
+
+    def _reconocer(self, esta, clave, fila, caps):
+        """Cómo estaba la serie que llega, o None si es nueva. [esta]: la que hay con su número."""
+        if esta and igual(esta, fila):
+            return esta
+        tocayas, horas = self._tocayas(clave, fila), {c[7] for c in caps if c[7]}
+        ella = [s for s in tocayas if self._leida_a(s["clave"], horas)]
+        if not ella:
+            if esta and not self._caducada(esta):
+                return esta         # le han corregido el título
+            ella = [s for s in tocayas if self._caducada(s)]
+        biblioteca = lambda c: c.lstrip("~").rpartition("/")[0]
+        return max(ella, key=lambda s: (biblioteca(s["clave"]) == biblioteca(clave), s["recibida"], s["clave"]), default=None)
+
+    def _mover(self, clave, otra):
+        """Le cambia la clave, con todo lo suyo. Sin [otra], se queda sin número."""
+        if not otra:
+            otra = "~" + clave
+            while self._de_clave(otra):
+                otra = "~" + otra
+        self.db.execute("PRAGMA defer_foreign_keys=ON")     # hasta el COMMIT
+        for tabla, columna in (("serie", "clave"), ("capitulo", "serie"), ("avance", "serie")):
+            self.db.execute(f"UPDATE {tabla} SET {columna}=? WHERE {columna}=?", (otra, clave))
+
+    def _renumerar(self, clave, caps):
+        """Pone a los capítulos guardados, y a sus apuntes, la clave que tienen ahora. Son los mismos si coinciden tomo y número; y el título, que es lo que
+        distingue a los especiales."""
+        suyos, nueva = self._capitulos(clave), {}
+        for n in (3, 2):
+            libres, puestas = {}, set(nueva.values())
+            for p in suyos:
+                if p["clave"] not in nueva:
+                    libres.setdefault((p["tomo"], p["numero"], p["titulo"])[:n], []).append(p["clave"])
+            for k, titulo, num, tomo, *_ in caps:
+                if k not in puestas and libres.get((tomo, num, titulo)[:n]):
+                    nueva[libres[(tomo, num, titulo)[:n]].pop(0)] = k
+        ahora = lambda k: nueva.get(k) or "~" + k.lstrip("~")       # la de uno que no llega puede ser ahora la de otro
+        self.db.execute("DELETE FROM capitulo WHERE serie=?", (clave,))
+        self.db.executemany("INSERT OR REPLACE INTO capitulo VALUES(?,?,?,?,?,?,?,?,?)", [(clave, ahora(p["clave"]), *tuple(p)[2:]) for p in suyos])
+        apuntes = self.db.execute("SELECT id, capitulo FROM avance WHERE serie=? AND capitulo IS NOT NULL", (clave,)).fetchall()
+        self.db.executemany("UPDATE avance SET capitulo=? WHERE id=?", [(ahora(a["capitulo"]), a["id"]) for a in apuntes])
 
     @staticmethod
     def _comparar(antes, fila, previos, caps, cuando):
