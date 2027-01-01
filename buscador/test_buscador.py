@@ -86,7 +86,7 @@ class Kavita(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.pedidos.append((self.path, self.headers.get("Authorization")))
-        self.enviar({"token": "jwt"})
+        self.enviar([] if "/Series/v2" in self.path else {"token": "jwt"})
 
 
 def modulo(archivo):
@@ -506,6 +506,213 @@ class EscaneoDeKavita(ConServicios):
         r, _ = self.escanear(KAVITA_URL="http://127.0.0.1:9")
         self.assertEqual(1, r.returncode)
         self.assertNotIn("clave-kavita", r.stdout + r.stderr)
+
+
+class LoDeKomfTrasEscanear(ConServicios):
+    """Con un Kavita que en cada escaneo rehace las fichas con lo que traen los archivos, menos lo bloqueado, como el de verdad."""
+    ARCHIVO = {"publicationStatus": 0, "releaseYear": 2019, "tags": [], "summary": "Del archivo", "genres": [{"id": 1, "title": "Misterio"}]}
+    KOMF = {"publicationStatus": 4, "releaseYear": 2003, "tags": [{"id": 5, "title": "Detective"}, {"id": 6, "title": "Crime/s"}]}
+    ENLACES = "https://fuente.example/x,https://anilist.co/manga/30021"
+
+    def setUp(self):
+        super().setUp()
+        self.series, self.escaneos, self.miradas, self.cambiadas, self.no_valen, self.ilegibles = {}, [], [], [], set(), set()
+        self.escaneado, self.dura, self.rechaza, self.callado, self.fallos, self.mientras = 0, 0, False, False, 0, lambda: None
+        prueba = self
+
+        class KavitaQueEscanea(Kavita):
+            def do_GET(self):
+                if "/Library/libraries" in self.path:
+                    if prueba.fallos:
+                        prueba.fallos -= 1
+                        return self.send_error(500)
+                    return self.enviar([{"id": n, "lastScanned": f"escaneo {prueba.escaneado}"} for n in (1, 2)])
+                n = int(self.path.split("=")[1])
+                prueba.miradas.append(n)
+                self.send_error(500) if n in prueba.ilegibles else self.enviar(prueba.series[n]["ficha"])
+
+            def do_POST(self):
+                cuerpo = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if "/Library/scan" in self.path:
+                    if prueba.rechaza:
+                        return self.send_error(500)
+                    prueba.escaneos.append(self.path)
+                    if prueba.dura is not None:         # si no, no acaba
+                        threading.Timer(prueba.dura, prueba.acabar).start() if prueba.dura else prueba.acabar()
+                elif "/Series/v2" in self.path:
+                    if prueba.callado:
+                        return self.connection.close()
+                    return self.enviar([{"id": i, "name": f"Serie {i}", "created": "2026-01-02", "coverImageLocked": True} | s for i, s in prueba.series.items()])
+                elif "/Series/metadata" in self.path:
+                    f = json.loads(cuerpo)["seriesMetadata"]
+                    if f["seriesId"] in prueba.no_valen:
+                        return self.send_error(400)
+                    prueba.cambiadas.append(f["seriesId"])
+                    prueba.series[f["seriesId"]]["ficha"] = f
+                super().do_POST()
+
+        for nombre, manejador in (("KAVITA_URL", KavitaQueEscanea), ("KOMF_URL", Kavita)):
+            s = servir(manejador)
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+            self.env[nombre] = f"http://127.0.0.1:{s.server_port}"
+        os.rmdir(os.path.join(self.biblioteca, "novelas"))
+
+    def acabar(self):
+        for s in self.series.values():
+            s["ficha"] |= {c: v for c, v in self.ARCHIVO.items() if not s["ficha"][c + "Locked"]}
+        self.mientras()
+        self.escaneado += 1
+
+    def pon(self, n, *bloqueados, enlaces=ENLACES, **mas):
+        self.series[n] = {"libraryId": 1, "lastChapterAddedUtc": "2026-01-02", "ficha": {
+            "seriesId": n, "webLinks": enlaces, **self.ARCHIVO, **(self.KOMF if enlaces == self.ENLACES else {}), **mas, **{c + "Locked": c in bloqueados for c in self.ARCHIVO}}}
+
+    def tiene(self, n):
+        return {c: self.series[n]["ficha"][c] for c in self.KOMF}
+
+    def escanear(self, *args, **env):
+        self.miradas.clear(), self.cambiadas.clear()
+        self.r = self.orden("kavita-escanear.py", *(args or ["--forzar"]), **env)
+        return self.r.returncode
+
+    def pendientes(self):
+        """Las bibliotecas con un escaneo pedido que aún no ha acabado."""
+        with open(os.path.join(self.datos, "lo-de-komf.json"), encoding="utf-8") as f:
+            return [numero for numero, p in json.load(f).items() if p["pedido"]]
+
+    def test_sigue_lo_de_komf_y_lo_demas_es_del_archivo(self):
+        self.pon(1, summary="In English", genres=[{"id": 2, "title": "Mystery"}])
+        self.pon(2, enlaces="https://fuente.example/y", publicationStatus=2, tags=[{"id": 9, "title": "De un archivo que ya no está"}])
+        self.pon(3, tags=[])
+        for vez in (1, 2):
+            self.assertEqual(0, self.escanear(), self.r.stdout + self.r.stderr)
+            self.assertEqual(self.ARCHIVO | self.KOMF | {"webLinks": self.ENLACES}, {c: self.series[1]["ficha"][c] for c in (*self.ARCHIVO, "webLinks")}, f"escaneo {vez}")
+            self.assertFalse(any(v for c, v in self.series[1]["ficha"].items() if c.endswith("Locked")), "bloqueado, Komf no podría cambiarlo")
+            self.assertEqual([1, 3], self.cambiadas, "en la que no ha completado Komf manda el archivo")
+            self.assertEqual((self.KOMF | {"tags": []}, []), (self.tiene(3), self.pendientes()))
+        self.assertEqual("Escaneo de mangas pedido a Kavita\nDevueltos el estado, el año y las etiquetas de Komf a 2 series\n", self.r.stdout)
+        self.assertEqual(2, len(self.escaneos))
+
+    def test_a_las_que_tienen_capitulos_nuevos_las_completa_komf(self):
+        self.pon(1)
+        self.pon(2)
+        self.mientras = lambda: self.series[1].update(lastChapterAddedUtc="2026-05-06")
+        self.escanear()
+        self.assertEqual([2], self.cambiadas, "lo de antes puede no valer: quizá ha terminado")
+        self.pon(1)
+        self.escanear(KOMF_URL="http://127.0.0.1:9")
+        self.assertEqual([1, 2], sorted(self.cambiadas), "si no está en marcha, no las va a completar")
+        self.assertEqual(self.KOMF, self.tiene(1))
+
+    def test_lo_que_bloquea_el_usuario_no_se_toca(self):
+        self.pon(1, "publicationStatus", publicationStatus=1)
+        self.pon(2, "tags", tags=[{"id": 9, "title": "Mía"}])
+        self.pon(3, *self.KOMF)
+        self.escanear()
+        self.assertEqual([self.KOMF | {"publicationStatus": 1}, self.KOMF | {"tags": [{"id": 9, "title": "Mía"}]}, self.KOMF], [self.tiene(n) for n in (1, 2, 3)])
+        self.assertEqual([1, 2], sorted(self.cambiadas))
+
+    def test_si_komf_la_completa_mientras_tanto_vale_lo_ultimo(self):
+        nuevo = {"publicationStatus": 0, "releaseYear": 2004, "tags": [{"id": 7, "title": "Otra"}]}
+        recuperada = self.KOMF | {"tags": []}                                   # la 2 ya lo había perdido, y los catálogos no le dan etiquetas
+        self.pon(1), self.pon(2, **{c: self.ARCHIVO[c] for c in self.KOMF})
+        self.mientras = lambda: (self.series[1]["ficha"].update(nuevo), self.series[2]["ficha"].update(recuperada))
+        self.escanear()
+        self.assertEqual((nuevo, recuperada, []), (self.tiene(1), self.tiene(2), self.cambiadas))
+
+    def test_si_se_corta_a_medias_se_sigue_en_la_proxima_pasada(self):
+        self.pon(1)
+        self.dura = 3
+        with self.assertRaises(subprocess.TimeoutExpired):
+            subprocess.run([sys.executable, "kavita-escanear.py"], cwd=APP, env=self.env, capture_output=True, timeout=2)
+        self.assertEqual((1, 0, self.KOMF), (len(self.escaneos), self.escaneado, self.tiene(1)))
+        while not self.escaneado:
+            time.sleep(0.1)
+        self.assertEqual(0, self.tiene(1)["publicationStatus"])
+        self.escanear("--")
+        self.assertEqual((1, self.KOMF, []), (len(self.escaneos), self.tiene(1), self.pendientes()), self.r.stdout + self.r.stderr)
+
+    def test_tambien_tras_los_que_se_piden_desde_kavita(self):
+        self.pon(1), self.pon(2), self.pon(3)
+        self.escanear()
+        self.escanear("--")
+        self.assertEqual(([], ""), (self.miradas, self.r.stdout), "no ha habido otro")
+        self.series[2]["ficha"]["webLinks"] = "https://anilist.co/manga/99"     # en Komf se ha corregido qué obra es
+        self.acabar()
+        self.escanear("--")
+        self.assertEqual((self.KOMF, [1, 3], 1), (self.tiene(1), self.cambiadas, len(self.escaneos)), "lo apuntado de la otra ya no vale")
+        self.series[1]["ficha"] |= self.ARCHIVO                                 # hay otro a medias justo cuando toca pedir uno
+        self.escanear()
+        self.assertEqual((self.KOMF, 2), (self.tiene(1), len(self.escaneos)))
+
+    def test_si_no_acaba_a_tiempo_se_sigue_en_las_proximas_sin_dejar_de_escanear(self):
+        """Kavita se puede haber reiniciado a medias, y ese ya no acabaría nunca."""
+        self.pon(1), self.pon(2)
+        self.dura = None
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()):
+            m = modulo("kavita-escanear.py")
+            m.ESPERA = 0
+
+            def pasada(*args):
+                with mock.patch.object(sys, "argv", ["kavita-escanear.py", *args]):
+                    return m.main(), len(self.escaneos), self.pendientes()
+            self.assertEqual((0, 1, ["1"]), pasada("--forzar"))
+            self.series[1]["ficha"] |= self.ARCHIVO                             # ya ha pasado por esta
+            self.assertEqual((0, 1, ["1"]), pasada())
+            self.assertEqual(self.KOMF, self.tiene(1))
+            self.assertEqual((0, 2, ["1"]), pasada("--forzar"))
+            self.acabar()
+            self.assertEqual((0, 2, []), pasada())
+        self.assertEqual((self.KOMF, self.KOMF), (self.tiene(1), self.tiene(2)))
+
+    def test_lo_primero_son_los_capitulos_nuevos(self):
+        """Pase lo que pase con las fichas, el escaneo se pide."""
+        self.pon(1, enlaces="https://fuente.example/x")
+        self.dura = None
+        self.assertEqual((0, 1), (self.escanear(), len(self.escaneos)), "sin nada de Komf no se espera")
+        self.pon(1)
+        self.callado = True
+        self.assertEqual((0, 2), (self.escanear(), len(self.escaneos)), self.r.stdout)
+        self.assertIn("No se ha podido apuntar", self.r.stdout)
+        self.callado, self.dura = False, 0
+        for roto in ("{", "7", '["1"]', '{"1": {"series": {}}}', '{"1": null}'):
+            with open(os.path.join(self.datos, "lo-de-komf.json"), "w") as f:
+                f.write(roto)
+            antes = len(self.escaneos)
+            self.assertEqual((0, antes + 1, []), (self.escanear(), len(self.escaneos), self.pendientes()), (roto, self.r.stdout + self.r.stderr))
+
+    def test_si_kavita_no_lo_acepta_no_cambia_nada(self):
+        self.pon(1)
+        self.rechaza = True
+        self.assertEqual(1, self.escanear())
+        self.rechaza = False
+        self.assertEqual(0, self.escanear())
+        self.assertEqual((1, self.KOMF, []), (len(self.escaneos), self.tiene(1), self.pendientes()))
+
+    def test_si_kavita_no_contesta_no_es_que_haya_acabado(self):
+        self.pon(1)
+        self.mientras = lambda: setattr(self, "fallos", 1)
+        self.escanear()
+        self.assertEqual((self.KOMF, []), (self.tiene(1), self.pendientes()))
+
+    def test_una_que_kavita_no_acepta_no_deja_sin_lo_suyo_a_las_demas(self):
+        for n in (1, 2, 3, 4):
+            self.pon(n)
+        self.no_valen, self.ilegibles = {2}, {3}
+        self.assertEqual(0, self.escanear())
+        self.assertEqual(([1, 4], []), (self.cambiadas, self.pendientes()))
+        self.assertIn("Kavita no ha aceptado la ficha de Serie 2", self.r.stdout)
+
+    def test_si_kavita_deja_de_responder_se_vuelve_a_intentar(self):
+        self.pon(1)
+        self.mientras = lambda: setattr(self, "callado", True)
+        self.assertEqual(0, self.escanear())
+        self.assertIn("No se ha podido devolver", self.r.stdout)
+        self.assertEqual((0, ["1"]), (self.series[1]["ficha"]["publicationStatus"], self.pendientes()))
+        self.callado, self.mientras = False, lambda: None
+        self.escanear("--")
+        self.assertEqual((1, self.KOMF, []), (len(self.escaneos), self.tiene(1), self.pendientes()), self.r.stdout)
 
 
 class FichasDeKomf(ConServicios):

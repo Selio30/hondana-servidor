@@ -68,7 +68,7 @@ docker compose up -d                      # sin Komf
 docker compose --profile fichas up -d     # con Komf
 ```
 
-Komf completa lo que vaya llegando y, poco a poco, lo que ya estuviera en Kavita: unas veinte series cada diez minutos.
+Komf completa lo que vaya llegando y, poco a poco, lo que ya estuviera en Kavita: unas veinte series cada diez minutos. Tras cada escaneo se conservan su portada, su estado, su año y sus etiquetas; la sinopsis, los autores y los géneros vuelven a ser los de la fuente, que están en español.
 
 **6. Elige las fuentes que van primero**, si quieres. Esto enseña el número de cada una; las que pongas en `FUENTES_ESPANA` tienen prioridad:
 
