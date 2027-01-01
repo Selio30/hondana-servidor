@@ -9,7 +9,7 @@ manera. Aquí se decide qué obra es, y manga-add.py la busca después en las fu
   finales     en qué capítulo acaba según cada catálogo, si está terminada: no siempre dicen lo mismo (ver cuantos_son)
 MyAnimeList no tiene un buscador abierto; AniList cuenta lo mismo.
 """
-import difflib, json, os, re, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import difflib, html, json, os, re, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -17,6 +17,7 @@ CACHE = os.path.join(os.environ.get("BUSCADOR_DATOS", "/datos"), ".obras-cache.j
 VIGENCIA = 86400
 TIPOS = {"JP": "Manga", "KR": "Manhwa", "CN": "Manhua", "TW": "Manhua", "HK": "Manhua"}
 ESTADOS = {"FINISHED": "terminada", "RELEASING": "en curso", "HIATUS": "en pausa", "CANCELLED": "cancelada", "NOT_YET_RELEASED": "sin publicar"}
+EN_KAVITA = {"finished": 4, "complete": 4, "releasing": 0, "ongoing": 0, "not_yet_released": 0, "hiatus": 1, "cancelled": 3}     # ver como_komf
 
 
 # ---------------------------------------------------------------- títulos
@@ -119,6 +120,15 @@ def si_puede(nombre, funcion, *args):
         return funcion(*args)
     except Exception as e:
         print(f"({nombre} no responde: {str(e)[:80]})", flush=True)
+
+
+def si_existe(funcion, *args, **mas):
+    """Lo que dé un catálogo, o None si ya no tiene esa obra."""
+    try:
+        return funcion(*args, **mas)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
 
 
 CAMPOS = ("id title{romaji english} synonyms format status chapters startDate{year} popularity isAdult countryOfOrigin coverImage{large}"
@@ -303,6 +313,30 @@ def obra(ident):
         raise ValueError(f"«{ident}» no es el id de una obra")
     x = _guardadas().get(ident) or (de_anilist if ident.startswith("al") else de_mangaupdates)(int(ident[2:]))
     return completa(x)
+
+
+def como_komf(enlaces):
+    """Lo que pone Komf en la ficha de Kavita a la obra de esos enlaces, que son los que deja él: el estado, el año y las quince etiquetas con
+    más votos de cada catálogo. Manda el primero, y lo que no diga ninguno no va."""
+    res = {"tags": []}
+    for enlace in enlaces.split(","):
+        if (m := re.search(r"mangaupdates\.com/series/([0-9a-z]+)", enlace)) and (x := si_existe(pedir, f"https://api.mangaupdates.com/v1/series/{int(m[1], 36)}")):
+            estados = {e.lower() for e in re.findall(r"\((.*?)\)", x.get("status") or "")}        # «12 Volumes (Complete)», y otra línea por cada edición
+            estado, año = estados.pop() if len(estados) == 1 else "", str(x.get("year") or "")[:4]
+            votadas = [(c["votes"], html.unescape(c["category"])) for c in x.get("categories") or []]
+        elif (m := re.search(r"anilist\.co/manga/(\d+)", enlace)) and (
+                x := si_existe(anilist, "query($i:Int){Media(id:$i,type:MANGA){status startDate{year} tags{name rank}}}", i=int(m[1]))):
+            x = x["Media"]
+            estado, año = (x["status"] or "").lower(), str((x["startDate"] or {}).get("year") or "")
+            votadas = [(t["rank"], t["name"]) for t in x["tags"] or [] if (t["rank"] or 0) >= 60]
+        else:
+            continue
+        if estado in EN_KAVITA:
+            res.setdefault("publicationStatus", EN_KAVITA[estado])
+        if año.isdigit():
+            res.setdefault("releaseYear", int(año))
+        res["tags"] += [{"id": 0, "title": t} for _, t in sorted(votadas, key=lambda v: -v[0])[:15]]
+    return {c: v for c, v in res.items() if v != []}
 
 
 def cuantos_son(x, topes=()):

@@ -715,7 +715,18 @@ class LoDeKomfTrasEscanear(ConServicios):
         self.assertEqual((1, self.KOMF, []), (len(self.escaneos), self.tiene(1), self.pendientes()), self.r.stdout)
 
 
+def fichas_con_catalogos():
+    """kavita-fichas de verdad, menos lo que contestan los catálogos."""
+    f, hay = modulo("kavita-fichas.py"), Catalogos()
+    hay.media(30021, "DEATH NOTE", año=2003, etiquetas=[("Detective", 96)])
+    if "--caidos" not in sys.argv:
+        f.cat.pedir = hay.pedir
+    sys.exit(f.main())
+
+
 class FichasDeKomf(ConServicios):
+    PROGRAMA = "-c", "import test_buscador; test_buscador.fichas_con_catalogos()"
+
     def setUp(self):
         super().setUp()
         self.series, self.pedidas, self.miradas, self.codigo = {}, [], [], 200
@@ -725,15 +736,19 @@ class FichasDeKomf(ConServicios):
             def do_GET(self):
                 n = int(re.search(r"/api/Series/metadata\?seriesId=(\d+)", self.path)[1])
                 prueba.miradas.append(n)
-                self.enviar({"webLinks": prueba.series[n]["enlaces"]})
+                self.enviar(prueba.series[n]["ficha"])
 
             def do_POST(self):
                 cuerpo = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if m := re.fullmatch(r"/api/Series/v2\?PageNumber=(\d+)&PageSize=(\d+)", self.path):
-                    json.loads(cuerpo)
+                    sin_etiquetas = json.loads(cuerpo)["statements"]
+                    prueba.assertIn(sin_etiquetas, ([], [{"field": 6, "comparison": 16, "value": ""}]))
                     n, t = int(m[1]), int(m[2])
-                    return self.enviar([{"id": i, "name": f"Serie {i}", "libraryId": s["biblioteca"], "created": s["creada"], "coverImageLocked": s["portada"]}
-                                        for i, s in sorted(prueba.series.items())][(n - 1) * t:n * t])
+                    return self.enviar([{"id": i, "name": f"Serie {i}", "libraryId": s["biblioteca"], "created": s["creada"], "coverImageLocked": s["portada"], "lastChapterAddedUtc": "ayer"}
+                                        for i, s in sorted(prueba.series.items()) if not (sin_etiquetas and s["ficha"]["tags"])][(n - 1) * t:n * t])
+                if self.path == "/api/Series/metadata":
+                    f = json.loads(cuerpo)["seriesMetadata"]
+                    prueba.series[f["seriesId"]]["ficha"] = f
                 super().do_POST()
 
         class Komf(Kavita):
@@ -749,8 +764,10 @@ class FichasDeKomf(ConServicios):
             self.addCleanup(s.shutdown)
             self.env[nombre] = f"http://127.0.0.1:{s.server_port}"
 
-    def pon(self, *ids, biblioteca=1, portada=False, enlaces="", creada="2026-01-02T10:00:00"):
-        self.series |= {i: dict(biblioteca=biblioteca, portada=portada, enlaces=enlaces, creada=creada) for i in ids}
+    def pon(self, *ids, biblioteca=1, portada=False, enlaces="", creada="2026-01-02T10:00:00", etiquetas=(), **mas):
+        self.series |= {i: dict(biblioteca=biblioteca, portada=portada, creada=creada, ficha={
+            "seriesId": i, "webLinks": enlaces, "tags": [{"id": 3, "title": t} for t in etiquetas], "publicationStatus": 0, "releaseYear": 2019, "summary": "Del archivo",
+            "tagsLocked": False, "publicationStatusLocked": False, "releaseYearLocked": False} | mas) for i in ids}
 
     def pasada(self, *args, horas=0, **env):
         """Las series que se piden a Komf en una pasada, [horas] después de la anterior."""
@@ -761,12 +778,12 @@ class FichasDeKomf(ConServicios):
             with open(ruta, "w", encoding="utf-8") as f:
                 json.dump({c: [n, t - horas * 3600] for c, (n, t) in hay.items()}, f)
         self.pedidas.clear()
-        self.r = self.orden("kavita-fichas.py", *args, **env)
+        self.r = self.orden(*self.PROGRAMA, *args, **env)
         return [int(p.rsplit("/", 1)[1]) for p in self.pedidas]
 
     def test_pide_las_que_faltan_y_solo_esas(self):
-        self.pon(1, portada=True)
-        self.pon(2, enlaces="https://fuente.example/x,https://www.mangaupdates.com/series/abc")
+        self.pon(1, portada=True, etiquetas=("Una",))
+        self.pon(2, enlaces="https://fuente.example/x,https://www.mangaupdates.com/series/abc", etiquetas=("Una",))
         self.pon(3, enlaces="https://fuente.example/x")     # la dirección de la fuente, no de un catálogo
         self.pon(4, biblioteca=2)
         self.pon(5, biblioteca=7)
@@ -828,6 +845,81 @@ class FichasDeKomf(ConServicios):
         self.pasada(KAVITA_URL="http://127.0.0.1:9")
         self.assertEqual(1, self.r.returncode)
         self.assertNotIn("clave-kavita", self.r.stdout + self.r.stderr)
+
+    PERDIDA = dict(portada=True, enlaces="https://fuente.example/x,https://anilist.co/manga/30021")
+
+    def test_las_que_perdieron_lo_de_komf_lo_recuperan_de_los_catalogos(self):
+        self.pon(1, **self.PERDIDA)
+        self.pon(2, **self.PERDIDA, etiquetas=("Una",))
+        self.pon(3, portada=True)                                               # esa portada la ha puesto el usuario
+        antes = {n: dict(s["ficha"]) for n, s in self.series.items()}
+        self.assertEqual([[], []], [self.pasada(), self.pasada()], "Komf pondría también su portada")
+        self.assertEqual(antes[1] | {"publicationStatus": 4, "releaseYear": 2003, "tags": [{"id": 0, "title": "Detective"}]}, self.series[1]["ficha"])
+        self.assertEqual((antes[2], antes[3]), (self.series[2]["ficha"], self.series[3]["ficha"]))
+        self.assertEqual("Fichas que recuperan el estado, el año y las etiquetas: Serie 1\n", self.r.stdout, self.r.stderr)
+        self.miradas.clear()
+        self.assertEqual(([], "", []), (self.pasada(), self.r.stdout, self.miradas))
+        self.pon(1, **self.PERDIDA, publicationStatus=1, publicationStatusLocked=True)
+        self.pon(*range(4, 30), **self.PERDIDA)
+        self.pasada("--forzar")
+        self.assertEqual((1, 2003), (self.series[1]["ficha"]["publicationStatus"], self.series[1]["ficha"]["releaseYear"]), "el estado lo ha puesto el usuario")
+        self.assertEqual({4}, {self.series[n]["ficha"]["publicationStatus"] for n in range(4, 30)})
+        self.pasada()
+        self.pon(*range(4, 30), **self.PERDIDA)
+        hechas = [self.pasada() or sum(self.series[n]["ficha"]["publicationStatus"] == 4 for n in range(4, 30)) for _ in range(3)]
+        self.assertEqual([0, 20, 26], hechas, "van unas pocas cada vez")
+
+    def test_si_los_catalogos_no_responden_se_recuperan_mas_tarde(self):
+        self.pon(1, **self.PERDIDA)
+        self.pasada()
+        for _ in range(2):
+            self.pasada("--caidos")
+            self.assertIn("No se ha podido pedir la ficha de Serie 1", self.r.stdout)
+        self.pasada()
+        self.assertEqual(4, self.series[1]["ficha"]["publicationStatus"], self.r.stdout + self.r.stderr)
+
+    def test_si_esta_apuntado_lo_que_tenian_no_hace_falta_preguntar(self):
+        suyo = {"publicationStatus": 3, "releaseYear": 1999, "tags": [{"id": 8, "title": "La mía"}]}
+        self.pon(1, 2, 3, **self.PERDIDA)
+        self.pon(4, **self.PERDIDA, publicationStatus=3, publicationStatusLocked=True)
+        with open(os.path.join(self.datos, "lo-de-komf.json"), "w", encoding="utf-8") as f:
+            json.dump({"1": {"escaneo": "x", "pedido": False, "series": {
+                f"{n} 2026-01-02T10:00:00": suyo | {"capitulo": "ayer", "webLinks": self.PERDIDA["enlaces"]} | mas for n, mas in (
+                    (1, {}), (2, {"capitulo": "anteayer"}), (3, {"webLinks": "https://anilist.co/manga/9"}), (4, {"releaseYear": 2019, "tags": []}))}}}, f)
+        self.pasada()
+        self.pasada()
+        quedan = [(f["publicationStatus"], f["releaseYear"], f["tags"][0]["title"]) for f in (s["ficha"] for s in self.series.values())]
+        self.assertEqual((3, 1999, "La mía"), quedan[0])
+        self.assertEqual([(4, 2003, "Detective")] * 2, quedan[1:3], "con capítulos nuevos puede haber terminado, y con otros enlaces es que era otra obra")
+        self.assertEqual((3, 2003, "Detective"), quedan[3], "con el estado bloqueado, lo demás se apuntó cuando ya lo había perdido")
+
+    def test_lo_que_no_dicen_los_catalogos_se_queda_como_esta(self):
+        self.pon(1, portada=True, enlaces="https://myanimelist.net/manga/21", publicationStatus=4)
+        antes = dict(self.series[1]["ficha"])
+        self.assertEqual([[]] * 3, [self.pasada(), self.pasada(), self.pasada("--forzar")])
+        self.assertEqual(antes, self.series[1]["ficha"])
+
+    def test_si_cambia_mientras_se_pregunta_vale_lo_ultimo(self):
+        self.pon(1, 2, **self.PERDIDA)
+
+        def como_komf(enlaces):
+            self.series[1]["ficha"] |= {"tags": [{"id": 9, "title": "De Komf"}]}
+            self.series[2]["ficha"] |= {"publicationStatus": 1, "publicationStatusLocked": True}
+            return {"publicationStatus": 4, "tags": [{"id": 0, "title": "Detective"}]}
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, "argv", ["kavita-fichas.py", "--forzar"]), contextlib.redirect_stdout(io.StringIO()):
+            m = modulo("kavita-fichas.py")
+            with mock.patch.object(m.cat, "como_komf", como_komf):
+                m.main()
+        self.assertEqual([(0, "De Komf"), (1, "Detective")], [(s["ficha"]["publicationStatus"], s["ficha"]["tags"][0]["title"]) for s in self.series.values()])
+
+    def test_la_que_pierde_las_etiquetas_despues_se_vuelve_a_mirar(self):
+        """Sin la portada, que le ha quitado el usuario, y con lo demás: no le faltaba nada."""
+        self.pon(1, **self.PERDIDA | dict(portada=False), etiquetas=("Una",))
+        self.assertEqual([[], [], []], [self.pasada(), self.pasada(), self.pasada()])
+        self.assertEqual([1], self.miradas)
+        self.pon(1, **self.PERDIDA | dict(portada=False))
+        self.assertEqual([[], []], [self.pasada(), self.pasada()])
+        self.assertEqual(4, self.series[1]["ficha"]["publicationStatus"])
 
 
 class Tareas(ConServicios):

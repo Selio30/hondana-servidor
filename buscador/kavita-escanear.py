@@ -151,7 +151,7 @@ def esperar(numero, token, antes, fin):
 
 
 def de_komf(numero, token):
-    """{clave: lo que ha puesto Komf} de las series de una biblioteca."""
+    """{clave: lo que ha puesto Komf} de las series de una biblioteca. De las que ya lo hayan perdido se ocupa kavita-fichas.py."""
     tienen = {}
     for s in series(token):
         if s["libraryId"] == int(numero):
@@ -174,7 +174,7 @@ def apuntada(s, f, apuntado, komf):
 
 def devolver(numero, token, fin=0):
     """Si ha habido un escaneo, pone otra vez lo de Komf donde falte. Al que se acaba de pedir se le espera hasta [fin]; si no da tiempo, se
-    sigue en la próxima pasada."""
+    sigue en la próxima pasada. De lo que no se pueda devolver se ocupa kavita-fichas.py."""
     devueltas = 0
     try:
         apuntado = leer(APUNTADO)

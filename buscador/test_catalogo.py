@@ -11,11 +11,11 @@ class Catalogos:
     def __init__(self):
         self.anilist, self.mangaupdates, self.mangadex, self.preguntas = [], [], [], []
 
-    def media(self, ident, romaji, ingles=None, *otros, pop=9, adulto=False, caps=None, año=2016, pais="JP", estado="FINISHED"):
+    def media(self, ident, romaji, ingles=None, *otros, pop=9, adulto=False, caps=None, año=2016, pais="JP", estado="FINISHED", etiquetas=()):
         """Una obra de AniList."""
         self.anilist.append({"id": ident, "title": {"romaji": romaji, "english": ingles}, "synonyms": list(otros), "format": "MANGA", "status": estado,
                              "chapters": caps, "startDate": {"year": año}, "popularity": pop, "isAdult": adulto, "countryOfOrigin": pais,
-                             "coverImage": {"large": f"https://s4.anilist.co/{ident}.jpg"},
+                             "coverImage": {"large": f"https://s4.anilist.co/{ident}.jpg"}, "tags": [{"name": n, "rank": r} for n, r in etiquetas],
                              "staff": {"edges": [{"role": "Story & Art", "node": {"name": {"full": "Fulano"}}}, {"role": "Assistant", "node": {"name": {"full": "Mengano"}}}]}})
 
     def serie(self, buscando, ident, titulo, *otros, tipo="Manga", año="2016", **mas):
@@ -181,6 +181,52 @@ class Ficha(ConCatalogos):
         self.assertEqual(["MASHLE: Tokubetsu Yomikiri", "Mashle: Especial"], c.titulos(especial)[1])
         self.assertEqual(["Saint Seiya Ω", "Pokémon", "Đại chiến Titan", "86"],
                          c.legibles(["Saint Seiya Ω", "Pokémon", "Ванпанчмен", "Đại chiến Titan", "진격의 거인", None, "86"]))
+
+
+class ComoKomf(ConCatalogos):
+    """Lo que pone Komf en Kavita, por los enlaces que deja en la ficha."""
+    MU, AL = "https://www.mangaupdates.com/series/1ljv3bs/death-note", "https://anilist.co/manga/30021"
+
+    def death_note(self, dice="12 Volumes (Complete)  \n7 Bunkoban Volumes (Complete)", año="2003", **mas):
+        self.hay.media(30021, "DEATH NOTE", **{"año": 2004, "etiquetas": [("Time Skip", 67), ("Detective", 96), ("Ninja", 20), ("Crime", None)]} | mas)
+        self.hay.serie("death note", int("1ljv3bs", 36), "Death Note", año=año, status=dice,
+                       categories=[{"category": "Notebook", "votes": 99}, {"category": "Shinigami &amp; Co", "votes": 136}])
+
+    def ficha(self, *enlaces):
+        f = c.como_komf(",".join(enlaces))
+        return f.get("publicationStatus"), f.get("releaseYear"), [t["title"] for t in f.get("tags", ())]
+
+    def test_junta_los_dos_catalogos_y_manda_el_primero(self):
+        self.death_note()
+        mu, al = ["Shinigami & Co", "Notebook"], ["Detective", "Time Skip"]
+        self.assertEqual((4, 2003, mu + al), self.ficha("https://fuente.example/manga/7", self.MU, self.AL))
+        self.assertEqual((4, 2004, al + mu), self.ficha(self.AL, self.MU))
+        self.assertEqual([(4, 2003, mu), (4, 2004, al)], [self.ficha(self.MU), self.ficha(self.AL)])
+        self.assertEqual({}, c.como_komf("https://fuente.example/manga/7,https://myanimelist.net/manga/21"), "lo que no se sabe no se pone")
+
+    def test_quince_etiquetas_de_cada_uno_como_mucho(self):
+        self.hay.media(30021, "x", etiquetas=[(f"E{i}", i) for i in range(50, 90)])
+        self.assertEqual([f"E{i}" for i in range(89, 74, -1)], self.ficha(self.AL)[2])
+
+    def test_el_estado_con_el_numero_de_kavita(self):
+        for dice, anilist, estado in (("30 Volumes (Ongoing)", "FINISHED", 0), ("3 Volumes (Hiatus)", "RELEASING", 1), ("2 Volumes (Cancelled)", "RELEASING", 3),
+                                      ("S1: 90 Chapters (Complete)\nS2: 9 Chapters (Ongoing)", "HIATUS", 1), (None, "FINISHED", 4), ("", "NOT_YET_RELEASED", 0), ("N/A", None, None)):
+            self.hay.anilist.clear(), self.hay.mangaupdates.clear()
+            self.death_note(dice, año=None, estado=anilist)
+            self.assertEqual((estado, 2004), self.ficha(self.MU, self.AL)[:2], (dice, anilist))
+
+    def test_la_que_ya_no_esta_en_un_catalogo(self):
+        self.death_note()
+        for codigo in (404, 503):
+            def pedir(url, *args, **mas):
+                if "mangaupdates" in url:
+                    raise urllib.error.HTTPError(url, codigo, "", {}, None)
+                return self.hay.pedir(url, *args, **mas)
+            self.cambiar("pedir", pedir)
+            if codigo == 404:
+                self.assertEqual((4, 2004, ["Detective", "Time Skip"]), self.ficha(self.MU, self.AL))
+            else:                   # si es que no responde, no se queda a medias
+                self.assertRaises(urllib.error.HTTPError, self.ficha, self.MU, self.AL)
 
 
 class Titulos(unittest.TestCase):
